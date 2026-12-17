@@ -288,9 +288,7 @@ pub fn simulate_squad_vs_stage(
                     let a_pwr = allies[*ai].power_bonus;
                     let e_pwr = enemies[ei].power_bonus;
 
-                    let d_len = card.dice.len();
-                    for di in 0..d_len {
-                        let ad = &card.dice[di];
+                    for (di, ad) in card.dice.iter().enumerate() {
                         if let Some(ec) = e_card
                             && let Some(bd) = ec.dice.get(di)
                         {
