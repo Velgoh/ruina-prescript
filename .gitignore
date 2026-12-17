@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+*.log
+*.bak
+*.dat
+*.tmp
+*.ruina_tmp
+cache/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

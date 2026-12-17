@@ -1,0 +1,17 @@
+[package]
+name = "ruina-extract"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+crc32fast.workspace = true
+image.workspace = true
+lz4_flex.workspace = true
+quick-xml.workspace = true
+ruina-core = { path = "../ruina-core" }
+serde.workspace = true
+serde_json.workspace = true
+texture2ddecoder.workspace = true
+windows-sys.workspace = true

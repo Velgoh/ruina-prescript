@@ -1,0 +1,10 @@
+[package]
+name = "ruina-save"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ruina-core = { path = "../ruina-core" }
+serde.workspace = true
+windows-sys.workspace = true

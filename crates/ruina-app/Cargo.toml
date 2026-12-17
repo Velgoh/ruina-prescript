@@ -1,0 +1,21 @@
+[package]
+name = "ruina-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+ruina-bridge-client = { path = "../ruina-bridge-client" }
+ruina-core = { path = "../ruina-core" }
+ruina-extract = { path = "../ruina-extract" }
+ruina-save = { path = "../ruina-save" }
+ruina-sim = { path = "../ruina-sim" }
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true
+
+[build-dependencies]
+winres = "0.1"

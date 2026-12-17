@@ -1,0 +1,13 @@
+[package]
+name = "ruina-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ruina-core = { path = "../ruina-core" }
+ruina-save = { path = "../ruina-save" }
+serde.workspace = true
+
+[dev-dependencies]
+ruina-extract = { path = "../ruina-extract" }
