@@ -7,14 +7,18 @@ mod thumbs;
 
 use anyhow::{Context, Result};
 use app::RuinaApp;
-use ruina_core::{validate_squad_inventory_for_chapter, LorId, Playstyle, Sephirah};
+use ruina_core::{
+    validate_squad_inventory_for_chapter, GameDatabase, LorId, Playstyle, Rarity, Sephirah,
+};
 use ruina_extract::{default_cache_dir, default_game_dir, load_or_extract_database};
-use ruina_save::{default_save_path, discover_save_slots, SaveFile};
+use ruina_save::{default_save_path, discover_save_slots, OwnedBookInstance, SaveFile, SaveSnapshot};
 use ruina_sim::{
-    assess_squad_readiness, classify_receptions, optimize_backup_floor_squads,
-    optimize_floor_squad, pick_backup_floors, plan_book_burns, select_best_floor,
+    analyze_gear_gap, assess_squad_readiness, classify_receptions, deployable_librarians,
+    format_drop_sources, optimize_backup_floor_squads, optimize_floor_squad, pick_backup_floors,
+    plan_book_burns, resolve_combat_page_sources, resolve_key_page_sources, select_best_floor,
     simulate_squad_vs_stage, ReceptionKind,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(windows)]
@@ -34,12 +38,264 @@ fn load_app_icon() -> egui::IconData {
     }
 }
 
+const BENCH_SYNTH_BOOK_BASE: i32 = 900_000;
+
+fn mask_snapshot_to_chapter(
+    db: &GameDatabase,
+    snap: &SaveSnapshot,
+    cap_chapter: i32,
+) -> SaveSnapshot {
+    let mut out = snap.clone();
+    out.chapter = cap_chapter.min(snap.chapter);
+    out.owned_books.retain(|b| {
+        db.key_pages
+            .get(&b.book_id)
+            .is_some_and(|kp| kp.chapter <= cap_chapter)
+    });
+    out.total_owned_cards.retain(|id, _| {
+        db.combat_pages
+            .get(id)
+            .is_some_and(|cp| cp.chapter <= cap_chapter)
+    });
+    out.unequipped_cards.retain(|id, _| {
+        db.combat_pages
+            .get(id)
+            .is_some_and(|cp| cp.chapter <= cap_chapter)
+    });
+    out
+}
+
+fn elevate_snapshot_floor_level(snap: &SaveSnapshot, level: i32) -> SaveSnapshot {
+    let mut out = snap.clone();
+    let target = level.clamp(1, 6);
+    for seph in &out.opened_sephirah {
+        let entry = out.floors.entry(*seph).or_insert_with(|| ruina_save::FloorSaveState {
+            sephirah: *seph,
+            level: target,
+            progress: 0,
+            mission_counts: HashMap::new(),
+            units: vec![],
+        });
+        if entry.level < target {
+            entry.level = target;
+        }
+    }
+    out
+}
+
+fn stage_is_excluded_from_grant(db: &GameDatabase, src_sid: &LorId, target_stage_id: i32, grant_chapter: i32) -> bool {
+    if src_sid.id == target_stage_id {
+        return true;
+    }
+    let Some(target) = db.stages.get(&LorId::vanilla(target_stage_id)) else {
+        return false;
+    };
+    let Some(src) = db.stages.get(src_sid) else {
+        return false;
+    };
+    if src.is_creature {
+        return false;
+    }
+    if src.chapter > grant_chapter {
+        return true;
+    }
+    if !target.is_creature
+        && (src.chapter > target.chapter
+            || (src.chapter == target.chapter && src.id.id >= target.id.id))
+    {
+        return true;
+    }
+    false
+}
+
+fn grant_snapshot_to_chapter(
+    db: &GameDatabase,
+    snap: &SaveSnapshot,
+    grant_chapter: i32,
+    target_stage_id: i32,
+) -> SaveSnapshot {
+    let mut out = snap.clone();
+    out.chapter = out.chapter.max(grant_chapter);
+
+    // Ensure authentic unique/story progression flags exist when testing endgame stages in memory.
+    let mut excluded_kps: HashSet<LorId> = HashSet::new();
+    let mut excluded_cps: HashSet<LorId> = HashSet::new();
+    for stg in db.stages.values() {
+        let is_excluded = stage_is_excluded_from_grant(db, &stg.id, target_stage_id, grant_chapter);
+        if !is_excluded {
+            continue;
+        }
+        let mut drop_books: HashSet<LorId> = stg.reward_books.iter().cloned().collect();
+        for w in &stg.waves {
+            for uid in &w.units {
+                if let Some(eu) = db.enemy_units.get(uid) {
+                    for (_, bid) in &eu.drop_table {
+                        drop_books.insert(bid.clone());
+                    }
+                }
+            }
+        }
+        for bid in &drop_books {
+            if let Some(box_def) = db.drop_books.get(bid) {
+                for kp_id in &box_def.equip_drops {
+                    excluded_kps.insert(kp_id.clone());
+                }
+                for cp_id in &box_def.card_drops {
+                    excluded_cps.insert(cp_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut owned_kp_counts: HashMap<LorId, usize> = HashMap::new();
+    let mut used_inst_ids: HashSet<i32> = HashSet::new();
+    for b in &out.owned_books {
+        *owned_kp_counts.entry(b.book_id.clone()).or_insert(0) += 1;
+        used_inst_ids.insert(b.instance_id);
+    }
+
+    let mut next_synth_inst = BENCH_SYNTH_BOOK_BASE;
+    let mut kp_ids: Vec<&LorId> = db.key_pages.keys().collect();
+    kp_ids.sort_by_key(|id| id.id);
+    for kp_id in kp_ids {
+        let kp = &db.key_pages[kp_id];
+        if kp.id.id <= 1
+            || !kp.id.package_id.is_empty()
+            || kp.is_enemy_only
+            || !kp.can_equip
+            || kp.chapter > grant_chapter
+            || matches!(kp.id.id, 8 | 102)
+            || excluded_kps.contains(kp_id)
+        {
+            continue;
+        }
+        let target_copies = if kp.equip_limit <= 1 {
+            1
+        } else {
+            (kp.equip_limit as usize).min(3)
+        };
+        let have = owned_kp_counts.get(kp_id).copied().unwrap_or(0);
+        if have >= target_copies {
+            continue;
+        }
+        // Only grant Key Pages with an authentic earlier drop source (never unobtainable/enemy/future pages).
+        let sources = resolve_key_page_sources(db, kp_id);
+        let has_allowed_src = !sources.is_empty()
+            && sources.iter().any(|s| {
+                s.stage_id
+                    .as_ref()
+                    .is_some_and(|sid| !stage_is_excluded_from_grant(db, sid, target_stage_id, grant_chapter))
+            });
+        if !has_allowed_src {
+            continue;
+        }
+        for _ in have..target_copies {
+            while used_inst_ids.contains(&next_synth_inst) {
+                next_synth_inst += 1;
+            }
+            let inst_id = next_synth_inst;
+            next_synth_inst += 1;
+            used_inst_ids.insert(inst_id);
+            out.owned_books.push(OwnedBookInstance {
+                book_id: kp_id.clone(),
+                instance_id: inst_id,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: vec![],
+                deck: vec![],
+                passives: vec![],
+                is_black_silence: false,
+            });
+        }
+    }
+
+    let mut cp_ids: Vec<&LorId> = db.combat_pages.keys().collect();
+    cp_ids.sort_by_key(|id| id.id);
+    for cp_id in cp_ids {
+        let cp = &db.combat_pages[cp_id];
+        if !cp.id.package_id.is_empty()
+            || !cp.is_collectible
+            || cp.is_ego_or_special
+            || cp.chapter > grant_chapter
+            || excluded_cps.contains(cp_id)
+        {
+            continue;
+        }
+        let sources = resolve_combat_page_sources(db, cp_id);
+        let has_allowed_src = !sources.is_empty()
+            && sources.iter().any(|s| {
+                s.stage_id
+                    .as_ref()
+                    .is_some_and(|sid| !stage_is_excluded_from_grant(db, sid, target_stage_id, grant_chapter))
+            });
+        if !has_allowed_src {
+            continue;
+        }
+        let target_copies = if cp.rarity == Rarity::Unique { 1 } else { 3 };
+        let have = out.total_owned_cards.get(cp_id).copied().unwrap_or(0);
+        if have < target_copies {
+            let delta = target_copies - have;
+            out.total_owned_cards.insert(cp_id.clone(), target_copies);
+            *out.unequipped_cards.entry(cp_id.clone()).or_insert(0) += delta;
+        }
+    }
+
+    out
+}
+
+fn is_general_invitation_only_kp(db: &GameDatabase, kp_id: &LorId) -> bool {
+    let sources = resolve_key_page_sources(db, kp_id);
+    !sources.is_empty()
+        && sources.iter().all(|s| {
+            s.stage_id
+                .as_ref()
+                .and_then(|sid| db.stages.get(sid))
+                .is_some_and(|st| st.is_normal_invitation)
+        })
+}
+
+fn is_general_invitation_only_cp(db: &GameDatabase, cp_id: &LorId) -> bool {
+    let sources = resolve_combat_page_sources(db, cp_id);
+    !sources.is_empty()
+        && sources.iter().all(|s| {
+            s.stage_id
+                .as_ref()
+                .and_then(|sid| db.stages.get(sid))
+                .is_some_and(|st| st.is_normal_invitation)
+        })
+}
+
+fn apply_budget_mode(db: &GameDatabase, snap: &SaveSnapshot) -> SaveSnapshot {
+    let mut out = snap.clone();
+    let cap = out.chapter;
+    out.owned_books.retain(|b| {
+        let Some(kp) = db.key_pages.get(&b.book_id) else {
+            return false;
+        };
+        if is_general_invitation_only_kp(db, &b.book_id) {
+            return false;
+        }
+        if kp.chapter >= cap && kp.rarity == Rarity::Unique {
+            return false;
+        }
+        true
+    });
+    out.total_owned_cards
+        .retain(|id, _| !is_general_invitation_only_cp(db, id));
+    out.unequipped_cards
+        .retain(|id, _| !is_general_invitation_only_cp(db, id));
+    out
+}
+
 fn main() -> Result<()> {
     logging::init_logging();
 
     let args: Vec<String> = std::env::args().collect();
     let smoke_check = args.iter().any(|a| a == "--smoke-check");
-    if smoke_check {
+    let gear_gap_cli = args.iter().any(|a| a == "--gear-gap");
+    let bench_config_pos = args.iter().position(|a| a == "--bench-config");
+    let list_stages_pos = args.iter().position(|a| a == "--list-stages");
+    if smoke_check || gear_gap_cli || bench_config_pos.is_some() || list_stages_pos.is_some() {
         #[cfg(windows)]
         attach_parent_console_if_cli();
     }
@@ -48,9 +304,404 @@ fn main() -> Result<()> {
     let save_path_opt = default_save_path();
     let cache_dir = default_cache_dir();
 
+    if let Some(pos) = list_stages_pos {
+        let game_dir = game_dir_opt.context("Could not locate Library of Ruina Steam install")?;
+        let (db, _) = load_or_extract_database(&game_dir, &cache_dir, "en", false)?;
+        let mut stages: Vec<_> = db.stages.values().collect();
+        stages.sort_by_key(|s| (s.chapter, s.id.id));
+        let mut out = String::new();
+        for s in stages {
+            out.push_str(&format!(
+                "{} | ch={} | creature={} | floors={} | {}\n",
+                s.id.id, s.chapter, s.is_creature, s.floor_num, s.name
+            ));
+        }
+        if let Some(path) = args.get(pos + 1).filter(|s| !s.starts_with("--")) {
+            std::fs::write(path, &out)?;
+        }
+        print!("{out}");
+        return Ok(());
+    }
+
+    if let Some(pos) = bench_config_pos {
+        let stage_id: i32 = args
+            .get(pos + 1)
+            .context("Usage: --bench-config <stage_id> <out_json_path> [--runs N] [--timescale F] [--timeout SEC] [--bench-chapter-cap N]")?
+            .parse()
+            .context("Invalid stage_id for --bench-config")?;
+        let out_path = std::path::PathBuf::from(
+            args.get(pos + 2)
+                .context("Missing <out_json_path> for --bench-config")?,
+        );
+        let parse_opt = |flag: &str| -> Option<&str> {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .map(|s| s.as_str())
+        };
+        let runs: u32 = parse_opt("--runs")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3)
+            .max(1);
+        let time_scale: f32 = parse_opt("--timescale")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(8.0)
+            .clamp(1.0, 20.0);
+        let run_timeout_sec: u32 = parse_opt("--timeout")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(240)
+            .max(30);
+        let chapter_cap: Option<i32> = parse_opt("--bench-chapter-cap")
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&c| c > 0);
+        let floor_level: Option<i32> = parse_opt("--bench-floor-level")
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&l| l > 0);
+        let grant_chapter: Option<i32> = parse_opt("--bench-grant-chapter")
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&c| c > 0);
+        let budget_mode = args.iter().any(|a| a == "--bench-budget-mode");
+
+        let game_dir = game_dir_opt.context("Could not locate Library of Ruina Steam install")?;
+        let save_path = save_path_opt.context("Could not locate any save_slot_N.dat")?;
+        let (db, _) = load_or_extract_database(&game_dir, &cache_dir, "en", false)?;
+        let save = SaveFile::load(&save_path)?;
+        let mut active_snap = if let Some(cap) = chapter_cap {
+            mask_snapshot_to_chapter(&db, &save.snapshot, cap)
+        } else {
+            save.snapshot.clone()
+        };
+        if let Some(gc) = grant_chapter {
+            active_snap = grant_snapshot_to_chapter(&db, &active_snap, gc, stage_id);
+        }
+        if budget_mode {
+            active_snap = apply_budget_mode(&db, &active_snap);
+        }
+        if let Some(fl) = floor_level {
+            active_snap = elevate_snapshot_floor_level(&active_snap, fl);
+        }
+        let stg = db
+            .stages
+            .get(&LorId::vanilla(stage_id))
+            .with_context(|| format!("Stage {stage_id} not found in extracted database"))?;
+        let rec = select_best_floor(&db, &active_snap, Some(stg));
+        let opt = optimize_floor_squad(
+            &db,
+            &active_snap,
+            rec.floor,
+            Playstyle::SmartAuto,
+            Some(stg),
+            &[],
+            false,
+        );
+        let backup_floors = pick_backup_floors(&db, &active_snap, rec.floor, Some(stg));
+        let backup_squads = optimize_backup_floor_squads(
+            &db,
+            &active_snap,
+            &opt.optimal_squad,
+            &backup_floors,
+            Playstyle::SmartAuto,
+            Some(stg),
+            false,
+        );
+        let mut squads = vec![opt.optimal_squad.clone()];
+        squads.extend(backup_squads);
+        let floor_order: Vec<i32> = squads.iter().map(|s| s.sephirah.csharp_enum()).collect();
+
+        // Emit only the synthetic books & extra card copies actually referenced by generated squads.
+        let mut grant_books_json = Vec::new();
+        let mut seen_grant_insts: HashSet<i32> = HashSet::new();
+        let mut needed_cards: HashMap<i32, usize> = HashMap::new();
+        let orig_book_insts: HashSet<i32> = save
+            .snapshot
+            .owned_books
+            .iter()
+            .map(|b| b.instance_id)
+            .collect();
+        let active_book_map: HashMap<i32, i32> = active_snap
+            .owned_books
+            .iter()
+            .map(|b| (b.instance_id, b.book_id.id))
+            .collect();
+        for sq in &squads {
+            for lib in &sq.librarians {
+                for inst in std::iter::once(lib.key_page_instance_id)
+                    .chain(lib.attributed_donor_instances.iter().copied())
+                {
+                    if inst > 0
+                        && !orig_book_insts.contains(&inst)
+                        && seen_grant_insts.insert(inst)
+                        && let Some(&book_id) = active_book_map.get(&inst)
+                    {
+                        grant_books_json.push(serde_json::json!({
+                            "instance_id": inst,
+                            "book_id": book_id,
+                        }));
+                    }
+                }
+                for cid in &lib.deck {
+                    if cid.package_id.is_empty() && cid.id > 0 {
+                        *needed_cards.entry(cid.id).or_insert(0) += 1;
+                    }
+                }
+                for extra in &lib.extra_decks {
+                    for cid in extra {
+                        if cid.package_id.is_empty() && cid.id > 0 {
+                            *needed_cards.entry(cid.id).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut grant_cards_json = Vec::new();
+        let mut card_ids_sorted: Vec<i32> = needed_cards.keys().copied().collect();
+        card_ids_sorted.sort();
+        for cid in card_ids_sorted {
+            let need = needed_cards[&cid];
+            let have_orig = save
+                .snapshot
+                .total_owned_cards
+                .get(&LorId::vanilla(cid))
+                .copied()
+                .unwrap_or(0);
+            if need > have_orig {
+                grant_cards_json.push(serde_json::json!({
+                    "card_id": cid,
+                    "count": need - have_orig,
+                }));
+            }
+        }
+
+        let gear_gap_json = if budget_mode {
+            let gg = analyze_gear_gap(
+                &db,
+                &active_snap,
+                &opt.optimal_squad,
+                rec.floor,
+                Playstyle::SmartAuto,
+                stg,
+                &[],
+            );
+            Some(serde_json::json!({
+                "verdict": gg.verdict.badge(),
+                "summary": gg.verdict_summary,
+                "gap_pct": gg.gap_pct,
+                "missing_key_pages": gg.missing_key_pages.iter().take(5).map(|m| m.name.clone()).collect::<Vec<_>>(),
+                "missing_combat_pages": gg.missing_combat_pages.iter().take(5).map(|m| m.name.clone()).collect::<Vec<_>>(),
+                "missing_passives": gg.missing_passives.iter().take(5).map(|m| m.passive_name.clone()).collect::<Vec<_>>(),
+            }))
+        } else {
+            None
+        };
+
+        let out_dir = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(out_dir)?;
+        let payload_path = out_dir.join(format!("apply_payload_{stage_id}.json"));
+        let result_path = out_dir.join(format!("bench_{stage_id}.results.jsonl"));
+        let payload_line =
+            ruina_bridge_client::serialize_apply_squads_payload(&squads, true, 1)?;
+        std::fs::write(&payload_path, payload_line)?;
+
+        let fwd = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+        let cfg_json = serde_json::json!({
+            "stage_id": stage_id,
+            "stage_name": stg.name,
+            "runs": runs,
+            "time_scale": time_scale,
+            "run_timeout_sec": run_timeout_sec,
+            "chapter_cap": chapter_cap,
+            "bench_floor_level": floor_level.unwrap_or(0),
+            "grant_chapter": grant_chapter,
+            "budget_mode": budget_mode,
+            "bench_grant_books": grant_books_json,
+            "bench_grant_cards": grant_cards_json,
+            "gear_gap": gear_gap_json,
+            "result_path": fwd(&result_path),
+            "apply_payload_path": fwd(&payload_path),
+            "floor_order": floor_order,
+        });
+        std::fs::write(&out_path, serde_json::to_string_pretty(&cfg_json)?)?;
+        let names: Vec<&str> = squads.iter().map(|s| s.sephirah.short_name()).collect();
+        println!(
+            "BENCH_CONFIG_OK stage={stage_id} ({}) floors=[{}] runs={runs} chapter_cap={chapter_cap:?} floor_level={floor_level:?} grant_chapter={grant_chapter:?} budget_mode={budget_mode} out={}",
+            stg.name,
+            names.join(", "),
+            out_path.display()
+        );
+        return Ok(());
+    }
+
+    if gear_gap_cli {
+        let game_dir = game_dir_opt.context("Could not locate Library of Ruina Steam install")?;
+        let save_path = save_path_opt.context("Could not locate any save_slot_N.dat")?;
+        let (db, _) = load_or_extract_database(&game_dir, &cache_dir, "en", false)?;
+        let save = SaveFile::load(&save_path)?;
+        let mut stage_ids: Vec<i32> = args
+            .iter()
+            .skip(1)
+            .filter_map(|a| a.parse::<i32>().ok())
+            .collect();
+        if stage_ids.is_empty() {
+            stage_ids = vec![50009, 206001, 210004, 205003, 203005, 207001];
+        }
+        println!(
+            "GEAR_GAP_REPORT: chapter={}, opened_floors={:?}, owned_books={}, unique_cards={}",
+            save.snapshot.chapter,
+            save.snapshot
+                .opened_sephirah
+                .iter()
+                .map(|s| s.short_name())
+                .collect::<Vec<_>>(),
+            save.snapshot.owned_books.len(),
+            save.snapshot.total_owned_cards.len()
+        );
+        for sid in stage_ids {
+            let Some(stg) = db.stages.get(&LorId::vanilla(sid)) else {
+                println!("STAGE {sid}: NOT FOUND");
+                continue;
+            };
+            let rec = select_best_floor(&db, &save.snapshot, Some(stg));
+            let opt = optimize_floor_squad(
+                &db,
+                &save.snapshot,
+                rec.floor,
+                Playstyle::SmartAuto,
+                Some(stg),
+                &[],
+                false,
+            );
+            let backups = pick_backup_floors(&db, &save.snapshot, rec.floor, Some(stg));
+            let report = analyze_gear_gap(
+                &db,
+                &save.snapshot,
+                &opt.optimal_squad,
+                rec.floor,
+                Playstyle::SmartAuto,
+                stg,
+                &[],
+            );
+            let dep = deployable_librarians(&save.snapshot, rec.floor, Some(stg));
+            let floor_lv = save.snapshot.floors.get(&rec.floor).map(|f| f.level).unwrap_or(1);
+            let squad_brief: Vec<String> = opt
+                .optimal_squad
+                .librarians
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{}{}={}",
+                        l.name,
+                        if l.is_reserve { "(Reserve)" } else { "" },
+                        db.book_name(&l.key_page_id)
+                    )
+                })
+                .collect();
+            println!(
+                "\n=== STAGE {} ({}) | Floor={} (Lv{}, deployable={}/{}) | Backups={:?} ===",
+                sid,
+                stg.name,
+                rec.floor.short_name(),
+                floor_lv,
+                dep,
+                save.snapshot.unlocked_librarians(rec.floor),
+                backups.iter().map(|b| b.short_name()).collect::<Vec<_>>()
+            );
+            println!("Owned Squad: [{}]", squad_brief.join(", "));
+            for lib in opt.optimal_squad.librarians.iter().filter(|l| !l.is_reserve) {
+                let kp_opt = db.key_pages.get(&lib.key_page_id);
+                let (cg, cs, ar) = ruina_sim::deck_resource_summary(
+                    &db,
+                    kp_opt,
+                    &lib.attributed_passive_ids,
+                    &lib.deck,
+                );
+                let mut counts: std::collections::BTreeMap<String, usize> =
+                    std::collections::BTreeMap::new();
+                for cid in &lib.deck {
+                    let name = db
+                        .combat_pages
+                        .get(cid)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| format!("#{}", cid.id));
+                    *counts.entry(name).or_insert(0) += 1;
+                }
+                let deck_str: Vec<String> = counts
+                    .into_iter()
+                    .map(|(n, c)| if c > 1 { format!("{c}x {n}") } else { n })
+                    .collect();
+                println!(
+                    "  * {} [{} | charge {cg}g/{cs}s, ammo/ranged={ar}]: {}",
+                    lib.name,
+                    db.book_name(&lib.key_page_id),
+                    deck_str.join(", ")
+                );
+            }
+            if !report.coherence_issues.is_empty() {
+                println!(
+                    "Coherence Issues ({}): {}",
+                    report.coherence_issues.len(),
+                    report.coherence_issues.join(" | ")
+                );
+            }
+            println!(
+                "Verdict: {} | Owned={:.1} vs IdealFarmable={:.1} (delta=+{:.1}, gap={:.1}%)",
+                report.verdict.badge(),
+                report.owned_score,
+                report.ideal_farmable_score,
+                report.score_delta,
+                report.gap_pct
+            );
+            println!(
+                "Missing Key Pages ({}):",
+                report.missing_key_pages.len()
+            );
+            for kp in &report.missing_key_pages {
+                println!(
+                    "  - {} (have {}/{}, Ch.{}) -> {}",
+                    kp.name,
+                    kp.have,
+                    kp.need,
+                    kp.chapter,
+                    format_drop_sources(&kp.sources)
+                );
+            }
+            println!("Missing Passives ({}):", report.missing_passives.len());
+            for p in &report.missing_passives {
+                println!(
+                    "  - {} (cost {}) from {} -> {}",
+                    p.passive_name,
+                    p.cost,
+                    p.source_kp_name,
+                    format_drop_sources(&p.sources)
+                );
+            }
+            println!(
+                "Missing Combat Pages ({}):",
+                report.missing_combat_pages.len()
+            );
+            for cp in &report.missing_combat_pages {
+                println!(
+                    "  - {} (have {}/{}, missing {}, Ch.{}) -> {}",
+                    cp.name,
+                    cp.have,
+                    cp.need,
+                    cp.missing,
+                    cp.chapter,
+                    format_drop_sources(&cp.sources)
+                );
+            }
+            if !report.future_locked_notes.is_empty() {
+                println!("Future/Endgame-Locked: {}", report.future_locked_notes.join(" | "));
+            }
+        }
+        return Ok(());
+    }
+
     if smoke_check {
         let game_dir = game_dir_opt.context("Could not locate Library of Ruina Steam install")?;
-        let save_path = save_path_opt.context("Could not locate save_slot_1.dat")?;
+        let save_path = save_path_opt.context("Could not locate any save_slot_N.dat")?;
         let (db, art) = load_or_extract_database(&game_dir, &cache_dir, "en", false)?;
         let save = SaveFile::load(&save_path)?;
         let recs = classify_receptions(&db, &save.snapshot, false);
@@ -229,6 +880,47 @@ fn main() -> Result<()> {
                 b_rows
             );
         }
+        for sid in [50005, 50001] {
+            if let Some(stg) = db.stages.get(&LorId::vanilla(sid)) {
+                let rec = select_best_floor(&db, &save.snapshot, Some(stg));
+                let opt = optimize_floor_squad(
+                    &db,
+                    &save.snapshot,
+                    rec.floor,
+                    Playstyle::SmartAuto,
+                    Some(stg),
+                    &[],
+                    false,
+                );
+                let rows: Vec<String> = opt
+                    .optimal_squad
+                    .librarians
+                    .iter()
+                    .map(|l| {
+                        let passives: Vec<&str> = l
+                            .attributed_passive_ids
+                            .iter()
+                            .filter_map(|p| db.passives.get(p).map(|pd| pd.name.as_str()))
+                            .collect();
+                        let deck: Vec<&str> = l.deck.iter().map(|c| db.card_name(c)).collect();
+                        format!(
+                            "{}:{} | passives={:?} | deck={:?}",
+                            l.name,
+                            db.book_name(&l.key_page_id),
+                            passives,
+                            deck
+                        )
+                    })
+                    .collect();
+                println!(
+                    "SMOKE_CH6_{sid}: stage={}, floor={}, reason={}, squad={:?}",
+                    stg.name,
+                    rec.floor.short_name(),
+                    rec.reason,
+                    rows
+                );
+            }
+        }
         if save.snapshot.opened_sephirah.contains(&Sephirah::Tiphereth)
             && let Some(qoh) = db.stages.get(&LorId::vanilla(205001))
         {
@@ -263,11 +955,13 @@ fn main() -> Result<()> {
                         .map(|p| p.cost)
                         .sum();
                     let cards: Vec<&str> = l.deck.iter().map(|cid| db.card_name(cid)).collect();
+                    let qoh_cap = ruina_core::max_passive_attribution_cost(save.snapshot.chapter);
                     format!(
-                        "{}:{} pass_cost={}/6 [{}] deck=[{}]",
+                        "{}:{} pass_cost={}/{} [{}] deck=[{}]",
                         l.name,
                         db.book_name(&l.key_page_id),
                         p_cost,
+                        qoh_cap,
                         p_desc.join(", "),
                         cards.join(", ")
                     )
@@ -313,7 +1007,7 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 800.0])
-            .with_min_inner_size([480.0, 520.0])
+            .with_min_inner_size([900.0, 560.0])
             .with_icon(Arc::new(load_app_icon()))
             .with_title("Ruina Companion"),
         ..Default::default()
@@ -339,4 +1033,162 @@ fn main() -> Result<()> {
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruina_core::{CardRange, CilMechanics, CombatPage, KeyPage, Rarity, ResistSet};
+    use ruina_save::OwnedBookInstance;
+    use std::collections::HashMap;
+
+    #[test]
+    fn mask_snapshot_to_chapter_filters_higher_chapter_gear_and_caps_chapter() {
+        let mk_kp = |id: i32, chapter: i32| KeyPage {
+            id: LorId::vanilla(id),
+            text_id: 0,
+            name: format!("KP{id}"),
+            book_icon: String::new(),
+            character_skin: String::new(),
+            rarity: Rarity::Common,
+            chapter,
+            episode: 0,
+            range_type: "Near".into(),
+            hp: 80,
+            bp: 40,
+            speed_min: 2,
+            speed_max: 5,
+            speed_dice: 1,
+            passive_cost: 6,
+            resists: ResistSet::default(),
+            passives: vec![],
+            only_cards: vec![],
+            categories: vec![],
+            is_enemy_only: false,
+            can_equip: true,
+            equip_limit: 5,
+        };
+        let mk_cp = |id: i32, chapter: i32| CombatPage {
+            id: LorId::vanilla(id),
+            name: format!("CP{id}"),
+            artwork: String::new(),
+            rarity: Rarity::Common,
+            range: CardRange::Near,
+            cost: 1,
+            chapter,
+            priority: 0,
+            script: String::new(),
+            script_desc: String::new(),
+            options: vec![],
+            dice: vec![],
+            mechanics: CilMechanics::default(),
+            is_collectible: true,
+            is_ego_or_special: false,
+        };
+        let mut db = GameDatabase::default();
+        let kp_ch4 = mk_kp(1004, 4);
+        let kp_ch6 = mk_kp(1006, 6);
+        db.key_pages.insert(kp_ch4.id.clone(), kp_ch4);
+        db.key_pages.insert(kp_ch6.id.clone(), kp_ch6);
+
+        let cp_ch4 = mk_cp(2004, 4);
+        let cp_ch6 = mk_cp(2006, 6);
+        db.combat_pages.insert(cp_ch4.id.clone(), cp_ch4);
+        db.combat_pages.insert(cp_ch6.id.clone(), cp_ch6);
+
+        let snap = SaveSnapshot {
+            version: "1".into(),
+            chapter: 6,
+            opened_sephirah: vec![Sephirah::Keter],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: vec![],
+            unequipped_cards: HashMap::from([
+                (LorId::vanilla(2004), 3),
+                (LorId::vanilla(2006), 3),
+            ]),
+            total_owned_cards: HashMap::from([
+                (LorId::vanilla(2004), 3),
+                (LorId::vanilla(2006), 3),
+            ]),
+            owned_books: vec![
+                OwnedBookInstance {
+                    book_id: LorId::vanilla(1004),
+                    instance_id: 1,
+                    locked: false,
+                    equipped_to_book_instance_id: -1,
+                    donor_book_instance_ids: vec![],
+                    deck: vec![],
+                    passives: vec![],
+                    is_black_silence: false,
+                },
+                OwnedBookInstance {
+                    book_id: LorId::vanilla(1006),
+                    instance_id: 2,
+                    locked: false,
+                    equipped_to_book_instance_id: -1,
+                    donor_book_instance_ids: vec![],
+                    deck: vec![],
+                    passives: vec![],
+                    is_black_silence: false,
+                },
+            ],
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::new(),
+            story_seen: vec![],
+            blue_primary_active: false,
+            locked_ensemble_floors: vec![],
+        };
+
+        let masked = mask_snapshot_to_chapter(&db, &snap, 4);
+        assert_eq!(masked.chapter, 4);
+        assert_eq!(masked.owned_books.len(), 1);
+        assert_eq!(masked.owned_books[0].book_id, LorId::vanilla(1004));
+        assert!(masked.total_owned_cards.contains_key(&LorId::vanilla(2004)));
+        assert!(!masked.total_owned_cards.contains_key(&LorId::vanilla(2006)));
+        assert!(masked.unequipped_cards.contains_key(&LorId::vanilla(2004)));
+        assert!(!masked.unequipped_cards.contains_key(&LorId::vanilla(2006)));
+
+        let elevated = elevate_snapshot_floor_level(&snap, 5);
+        assert_eq!(elevated.floors.get(&Sephirah::Keter).unwrap().level, 5);
+
+        db.drop_books.insert(
+            LorId::vanilla(3006),
+            ruina_core::DropBookDef {
+                id: LorId::vanilla(3006),
+                name: "Ch6 Book".into(),
+                chapter: 6,
+                book_icon: String::new(),
+                equip_prob: 1.0,
+                equip_drops: vec![LorId::vanilla(1006)],
+                card_drops: vec![LorId::vanilla(2006)],
+            },
+        );
+        db.stages.insert(
+            LorId::vanilla(50001),
+            ruina_core::StageDef {
+                id: LorId::vanilla(50001),
+                name: "Ch6 Stage".into(),
+                chapter: 6,
+                floor_num: 1,
+                is_creature: false,
+                is_normal_invitation: false,
+                map_info: String::new(),
+                invitation_books: vec![],
+                invitation_value: None,
+                reward_books: vec![LorId::vanilla(3006)],
+                waves: vec![],
+                floor_only: vec![],
+                except_floor: vec![],
+                condition_stages: vec![],
+            },
+        );
+        let granted = grant_snapshot_to_chapter(&db, &masked, 6, 99999);
+        assert!(granted.owned_books.iter().any(|b| b.book_id == LorId::vanilla(1006)));
+        assert!(granted.total_owned_cards.contains_key(&LorId::vanilla(2006)));
+        // Same stage drops must never be granted.
+        let excluded = grant_snapshot_to_chapter(&db, &masked, 6, 50001);
+        assert!(!excluded.owned_books.iter().any(|b| b.book_id == LorId::vanilla(1006)));
+        assert!(!excluded.total_owned_cards.contains_key(&LorId::vanilla(2006)));
+    }
 }

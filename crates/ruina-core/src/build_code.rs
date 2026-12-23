@@ -74,12 +74,15 @@ mod tests {
                 unit_index: 0,
                 name: "Yesod".to_string(),
                 pinned: false,
+                is_reserve: false,
+            is_locked: false,
                 key_page_id: LorId::vanilla(240001),
                 key_page_instance_id: 7,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![LorId::vanilla(10004)],
                 attributed_passive_sources: vec![],
                 deck: vec![LorId::vanilla(100001); 9],
+                extra_decks: Vec::new(),
             }],
         };
         let exported = ExportedSquad::from_squad(&squad);

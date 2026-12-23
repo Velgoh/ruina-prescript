@@ -19,11 +19,12 @@ use ruina_save::{
     write_squads_to_save, SaveFile, SaveWatcher,
 };
 use ruina_sim::{
-    analyze_stage_gimmicks, assess_squad_readiness, classify_receptions, compute_strengthen_targets,
-    next_floor_abno_note, optimize_backup_floor_squads, optimize_floor_squad, pick_backup_floors,
-    plan_book_burns, resolve_invite_chain_for_stage, select_best_floor, simulate_squad_vs_stage,
-    BlockedGoalChain, BurnPlan, FloorRecommendation, HighlightedReception, OptimizationResult,
-    ReceptionKind, SimReport, StrengthenTarget, StrengthenTier,
+    analyze_gear_gap, analyze_stage_gimmicks, assess_squad_readiness, classify_receptions,
+    compute_strengthen_targets, format_drop_sources, next_floor_abno_note,
+    optimize_backup_floor_squads, optimize_floor_squad, pick_backup_floors, plan_book_burns,
+    resolve_invite_chain_for_stage, select_best_floor, simulate_squad_vs_stage, BlockedGoalChain,
+    BurnPlan, FloorRecommendation, GearGapReport, GearGapVerdict, HighlightedReception,
+    OptimizationResult, ReceptionKind, SimReport, StrengthenTarget, StrengthenTier,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -80,6 +81,7 @@ struct LoadedState {
     burn_plan: BurnPlan,
     strengthen_targets: Vec<StrengthenTarget>,
     gear_warning: Option<String>,
+    gear_gap: Option<GearGapReport>,
     build_code_buf: String,
     bridge_installed: bool,
 }
@@ -234,9 +236,10 @@ impl RuinaApp {
                 );
                 let strengthen_targets = compute_strengthen_targets(&db, &save.snapshot);
                 let gear_warning = target_stage.and_then(|stg| {
+                    let active_squad = opt_result.optimal_squad.active_only();
                     let sim = simulate_squad_vs_stage(
                         &db,
-                        &opt_result.optimal_squad,
+                        &active_squad,
                         Some(stg),
                         100,
                         playstyle == Playstyle::SmartAuto,
@@ -244,10 +247,21 @@ impl RuinaApp {
                     assess_squad_readiness(
                         &db,
                         &save.snapshot,
-                        &opt_result.optimal_squad,
+                        &active_squad,
                         stg,
                         &sim,
                         &burn_plan,
+                    )
+                });
+                let gear_gap = target_stage.map(|stg| {
+                    analyze_gear_gap(
+                        &db,
+                        &save.snapshot,
+                        &opt_result.optimal_squad,
+                        active_floor,
+                        playstyle,
+                        stg,
+                        &pinned_units,
                     )
                 });
                 let build_code_buf = ExportedSquad::from_squad(&opt_result.optimal_squad)
@@ -269,6 +283,7 @@ impl RuinaApp {
                         burn_plan,
                         strengthen_targets,
                         gear_warning,
+                        gear_gap,
                         build_code_buf,
                         bridge_installed,
                     }),
@@ -362,9 +377,10 @@ impl RuinaApp {
         );
         st.strengthen_targets = compute_strengthen_targets(&st.db, &st.save.snapshot);
         st.gear_warning = target_stage.and_then(|stg| {
+            let active_squad = st.opt_result.optimal_squad.active_only();
             let sim = simulate_squad_vs_stage(
                 &st.db,
-                &st.opt_result.optimal_squad,
+                &active_squad,
                 Some(stg),
                 100,
                 self.playstyle == Playstyle::SmartAuto,
@@ -372,10 +388,21 @@ impl RuinaApp {
             assess_squad_readiness(
                 &st.db,
                 &st.save.snapshot,
-                &st.opt_result.optimal_squad,
+                &active_squad,
                 stg,
                 &sim,
                 &st.burn_plan,
+            )
+        });
+        st.gear_gap = target_stage.map(|stg| {
+            analyze_gear_gap(
+                &st.db,
+                &st.save.snapshot,
+                &st.opt_result.optimal_squad,
+                self.active_floor,
+                self.playstyle,
+                stg,
+                &self.pinned_units,
             )
         });
         st.build_code_buf = ExportedSquad::from_squad(&st.opt_result.optimal_squad)
@@ -458,6 +485,7 @@ impl RuinaApp {
                     burn_plan,
                     strengthen_targets,
                     gear_warning: None,
+                    gear_gap: None,
                     build_code_buf,
                     bridge_installed,
                 });
@@ -629,16 +657,33 @@ impl RuinaApp {
             .as_ref()
             .and_then(|st| st.save_path.file_stem())
             .and_then(|s| s.to_str())
-            .map(|name| {
-                if name.ends_with("_2") {
-                    2
-                } else if name.ends_with("_3") {
-                    3
-                } else {
-                    1
-                }
-            })
+            .and_then(|name| name.rsplit('_').next())
+            .and_then(|num| num.parse::<i32>().ok())
+            .map(|n| n.clamp(1, 3))
             .unwrap_or(1)
+    }
+
+    fn format_bridge_error(err: &anyhow::Error) -> String {
+        let raw = format!("{err:#}");
+        if raw.contains("not_loaded_into_library") {
+            "Game is not loaded into the Library hub yet — enter your save file first.".into()
+        } else if raw.contains("cannot_apply_during_active_battle") {
+            "Cannot apply builds during an active battle — finish or forfeit the reception first.".into()
+        } else if raw.contains("floor_not_found") {
+            "Selected floor is not unlocked or unavailable in the current scene.".into()
+        } else if raw.contains("inventory_not_ready") {
+            "Game inventory is still loading — wait a second and try again.".into()
+        } else if raw.contains("main_thread_timeout") {
+            "Bridge timed out waiting for the game main thread (tab in or unpause and retry).".into()
+        } else if raw.contains("unknown_id:") {
+            format!("Bridge rejected an unknown/modded page ID ({raw}).")
+        } else if raw.contains("refused") || raw.contains("not reachable") || raw.contains("timed out") {
+            "Game bridge is not reachable — make sure Library of Ruina is running with the bridge installed.".into()
+        } else if raw.contains("AddrInUse") || raw.contains("10048") {
+            "Bridge port 47291 is already in use by another process.".into()
+        } else {
+            format!("Bridge apply failed: {raw}")
+        }
     }
 
     fn apply_live_via_bridge(&mut self) {
@@ -678,8 +723,9 @@ impl RuinaApp {
                 }
             }
             Err(e) => {
+                let friendly = Self::format_bridge_error(&e);
                 logging::log_line(&format!("Bridge apply failed: {e}"));
-                self.status_msg = format!("Bridge apply failed: {e}");
+                self.status_msg = friendly;
             }
         }
     }
@@ -802,7 +848,28 @@ impl eframe::App for RuinaApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.bridge_connected {
-                        badge(ui, "AUTO-MOD LIVE", EMERALD);
+                        if self
+                            .bridge_status
+                            .as_ref()
+                            .is_some_and(|s| !s.is_bridge_version_compatible())
+                        {
+                            let got = self
+                                .bridge_status
+                                .as_ref()
+                                .map(|s| s.bridge_version.as_str())
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or("old");
+                            badge(
+                                ui,
+                                &format!(
+                                    "MOD OUTDATED ({got} != {})",
+                                    ruina_bridge_client::EXPECTED_BRIDGE_VERSION
+                                ),
+                                GOLD,
+                            );
+                        } else {
+                            badge(ui, "AUTO-MOD LIVE", EMERALD);
+                        }
                     } else if self.lor_running {
                         badge(ui, "LOR RUNNING", GOLD);
                     } else if self.loaded.as_ref().is_some_and(|s| s.bridge_installed) {
@@ -1369,6 +1436,29 @@ impl RuinaApp {
                 ui.add_space(8.0);
                 self.render_primary_apply_button(ui);
             });
+            if let Some(gap) = self.loaded.as_ref().and_then(|st| st.gear_gap.as_ref()) {
+                let bdg_col = match gap.verdict {
+                    GearGapVerdict::Ready => EMERALD,
+                    GearGapVerdict::UpgradesAvailable => GOLD,
+                    GearGapVerdict::GearGapFarmRecommended => CRIMSON,
+                };
+                let missing_cnt = gap.missing_key_pages.len()
+                    + gap.missing_passives.len()
+                    + gap.missing_combat_pages.len();
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, "GEAR GAP", bdg_col);
+                    badge(ui, gap.verdict.badge(), bdg_col);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Score {:.1} vs {:.1} ({missing_cnt} farmable upgrades — full drop list below)",
+                            gap.owned_score, gap.ideal_farmable_score
+                        ))
+                        .color(MUTED_TEXT)
+                        .size(11.5),
+                    );
+                });
+            }
             ui.add_space(5.0);
 
             let libs = self
@@ -1381,6 +1471,11 @@ impl RuinaApp {
                     self.render_librarian_card(&mut cols[i % cols.len()], lib);
                 }
             });
+
+            if let Some(gap) = self.loaded.as_ref().and_then(|st| st.gear_gap.as_ref()) {
+                ui.add_space(6.0);
+                self.render_gear_gap_panel(ui, gap);
+            }
 
             let backup_displays = self
                 .loaded
@@ -1397,6 +1492,8 @@ impl RuinaApp {
                                         l.name.clone(),
                                         st.db.book_name(&l.key_page_id).to_string(),
                                         l.deck.len(),
+                                        l.is_reserve,
+                                        l.is_locked,
                                     )
                                 })
                                 .collect::<Vec<_>>();
@@ -1425,9 +1522,16 @@ impl RuinaApp {
                                 .size(11.5),
                             );
                         });
-                        for (name, kp, deck_len) in rows {
+                        for (name, kp, deck_len, is_res, is_locked) in rows {
+                            let tag = if is_locked {
+                                " [Locked]"
+                            } else if is_res {
+                                " [Reserve]"
+                            } else {
+                                ""
+                            };
                             ui.label(
-                                egui::RichText::new(format!("• {name} — {kp} ({deck_len} cards)"))
+                                egui::RichText::new(format!("• {name}{tag} — {kp} ({deck_len} cards)"))
                                     .color(PARCHMENT)
                                     .size(11.5),
                             );
@@ -1446,6 +1550,173 @@ impl RuinaApp {
                 self.render_advanced_drawer(ui);
             });
         });
+    }
+
+    fn render_gear_gap_panel(&self, ui: &mut egui::Ui, gap: &GearGapReport) {
+        let (bdg_col, stroke_col) = match gap.verdict {
+            GearGapVerdict::Ready => (EMERALD, EMERALD.gamma_multiply(0.5)),
+            GearGapVerdict::UpgradesAvailable => (GOLD, GOLD.gamma_multiply(0.6)),
+            GearGapVerdict::GearGapFarmRecommended => (CRIMSON, CRIMSON.gamma_multiply(0.75)),
+        };
+        let total_missing = gap.missing_key_pages.len()
+            + gap.missing_passives.len()
+            + gap.missing_combat_pages.len();
+
+        egui::Frame::new()
+            .fill(PANEL_BG)
+            .stroke(egui::Stroke::new(1.0_f32, stroke_col))
+            .corner_radius(4.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    badge(ui, "GEAR GAP", bdg_col);
+                    badge(ui, gap.verdict.badge(), bdg_col);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} ({} deployable)",
+                            gap.stage_name,
+                            gap.floor.short_name(),
+                            gap.deployable_librarians
+                        ))
+                        .strong()
+                        .color(PARCHMENT)
+                        .size(12.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Owned {:.0} vs Ideal {:.0} ({:.1}% gap)",
+                            gap.owned_score, gap.ideal_farmable_score, gap.gap_pct
+                        ))
+                        .color(MUTED_TEXT)
+                        .size(11.5),
+                    );
+                });
+                ui.label(egui::RichText::new(&gap.verdict_summary).color(PARCHMENT).size(11.5));
+
+                if total_missing == 0
+                    && gap.future_locked_notes.is_empty()
+                    && gap.coherence_issues.is_empty()
+                {
+                    return;
+                }
+
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("gear_gap_scroll")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        if !gap.coherence_issues.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Deck Coherence Issues ({})",
+                                    gap.coherence_issues.len()
+                                ))
+                                .strong()
+                                .color(CRIMSON)
+                                .size(11.5),
+                            );
+                            for issue in &gap.coherence_issues {
+                                ui.label(
+                                    egui::RichText::new(format!("• {issue}"))
+                                        .color(PARCHMENT)
+                                        .size(11.0),
+                                );
+                            }
+                            ui.add_space(3.0);
+                        }
+                        if !gap.missing_key_pages.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Missing Key Pages ({})",
+                                    gap.missing_key_pages.len()
+                                ))
+                                .strong()
+                                .color(GOLD)
+                                .size(11.5),
+                            );
+                            for kp in &gap.missing_key_pages {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "• {} (have {}/{}, Ch.{}) — Farm: {}",
+                                        kp.name,
+                                        kp.have,
+                                        kp.need,
+                                        kp.chapter,
+                                        format_drop_sources(&kp.sources)
+                                    ))
+                                    .color(PARCHMENT)
+                                    .size(11.0),
+                                );
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        if !gap.missing_passives.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Missing Passives ({})",
+                                    gap.missing_passives.len()
+                                ))
+                                .strong()
+                                .color(AZURE)
+                                .size(11.5),
+                            );
+                            for p in &gap.missing_passives {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "• {} (cost {}) via {} — Farm: {}",
+                                        p.passive_name,
+                                        p.cost,
+                                        p.source_kp_name,
+                                        format_drop_sources(&p.sources)
+                                    ))
+                                    .color(PARCHMENT)
+                                    .size(11.0),
+                                );
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        if !gap.missing_combat_pages.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Missing Combat Pages ({})",
+                                    gap.missing_combat_pages.len()
+                                ))
+                                .strong()
+                                .color(EMERALD)
+                                .size(11.5),
+                            );
+                            for cp in &gap.missing_combat_pages {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "• {} (have {}/{}, need {} more, Ch.{}) — Farm: {}",
+                                        cp.name,
+                                        cp.have,
+                                        cp.need,
+                                        cp.missing,
+                                        cp.chapter,
+                                        format_drop_sources(&cp.sources)
+                                    ))
+                                    .color(PARCHMENT)
+                                    .size(11.0),
+                                );
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        if !gap.future_locked_notes.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Later / Endgame-Locked Upgrades (not farmable yet): {}",
+                                    gap.future_locked_notes.join(" · ")
+                                ))
+                                .color(MUTED_TEXT)
+                                .size(10.5),
+                            );
+                        }
+                    });
+            });
     }
 
     fn render_advanced_drawer(&mut self, ui: &mut egui::Ui) {
@@ -1565,12 +1836,15 @@ impl RuinaApp {
                                     unit_index: idx,
                                     name: el.name,
                                     pinned: false,
+                                    is_reserve: false,
+                is_locked: false,
                                     key_page_id: el.key_page,
                                     key_page_instance_id: inst,
                                     attributed_donor_instances: vec![],
                                     attributed_passive_ids: el.passives,
                                     attributed_passive_sources: vec![],
                                     deck: el.deck,
+                                    extra_decks: vec![],
                                 });
                             }
                             imported_squad = Some((exp.sephirah, imported));
@@ -1639,6 +1913,11 @@ impl RuinaApp {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(&lib.name).strong().color(PARCHMENT));
+                            if lib.is_locked {
+                                badge(ui, "LOCKED", CRIMSON);
+                            } else if lib.is_reserve {
+                                badge(ui, "RESERVE", AZURE);
+                            }
                             if lib.pinned {
                                 badge(ui, "PINNED", GOLD);
                             }
@@ -1719,6 +1998,11 @@ impl RuinaApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(&lib.name).strong());
+                    if lib.is_locked {
+                        badge(ui, "LOCKED", CRIMSON);
+                    } else if lib.is_reserve {
+                        badge(ui, "RESERVE", AZURE);
+                    }
                     ui.label(egui::RichText::new(kp_name).color(GOLD));
                 });
                 let mut counts: HashMap<&LorId, usize> = HashMap::new();
@@ -2329,6 +2613,9 @@ mod tests {
             invitation_value: None,
             waves: Vec::new(),
             reward_books: Vec::new(),
+            floor_only: Vec::new(),
+            except_floor: Vec::new(),
+            condition_stages: Vec::new(),
         }
     }
 

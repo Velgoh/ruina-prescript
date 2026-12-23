@@ -46,7 +46,7 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 `ruina-prescript` runs 100% standalone via disk save writes (`Apply & Launch Game`).
 
-If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen.
+If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `0.2.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
 
 ---
 

@@ -1,5 +1,6 @@
 pub mod burn_planner;
 pub mod clash;
+pub mod gear_gap;
 pub mod gimmicks;
 pub mod monte_carlo;
 pub mod optimizer;
@@ -7,6 +8,7 @@ pub mod progression;
 
 pub use burn_planner::*;
 pub use clash::*;
+pub use gear_gap::*;
 pub use gimmicks::*;
 pub use monte_carlo::*;
 pub use optimizer::*;
@@ -350,6 +352,9 @@ mod tests {
                     invitation_value: None,
                     waves: vec![],
                     reward_books: vec![],
+                    floor_only: vec![],
+                    except_floor: vec![],
+                    condition_stages: vec![],
                 },
             );
             let mut fake_snap = snap.clone();
@@ -699,6 +704,9 @@ mod tests {
         if !tiph_snap.opened_sephirah.contains(&Sephirah::Tiphereth) {
             tiph_snap.opened_sephirah.push(Sephirah::Tiphereth);
         }
+        if let Some(tfl) = tiph_snap.floors.get_mut(&Sephirah::Tiphereth) {
+            tfl.level = 2;
+        }
         if tiph_snap.unlocked_librarians(Sephirah::Tiphereth) >= 3 {
             let opt = optimize_floor_squad(
                 &db,
@@ -821,12 +829,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: ch1_kp.id.clone(),
                 key_page_instance_id: 1,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: vec![],
+                extra_decks: Vec::new(),
             }],
         };
         let low_sim = SimReport {
@@ -1143,9 +1154,15 @@ mod tests {
             waves: if units.is_empty() {
                 Vec::new()
             } else {
-                vec![StageWaveDef { units }]
+                vec![StageWaveDef {
+                    units,
+                    available_number: 0,
+                }]
             },
             reward_books: Vec::new(),
+            floor_only: Vec::new(),
+            except_floor: Vec::new(),
+            condition_stages: Vec::new(),
         };
         let stg_a = LorId::vanilla(40001);
         let stg_b = LorId::vanilla(40002);
@@ -1200,6 +1217,8 @@ mod tests {
             drop_boxes: std::collections::HashMap::new(),
             floors: std::collections::HashMap::new(),
             story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
         };
         snap.floors.insert(
             Sephirah::Gebura,
@@ -1538,8 +1557,14 @@ mod tests {
                 map_info: String::new(),
                 invitation_books: Vec::new(),
                 invitation_value: None,
-                waves: vec![StageWaveDef { units: vec![LorId::vanilla(1)] }],
+                waves: vec![StageWaveDef {
+                    units: vec![LorId::vanilla(1)],
+                    available_number: 0,
+                }],
                 reward_books: Vec::new(),
+                floor_only: Vec::new(),
+                except_floor: Vec::new(),
+                condition_stages: Vec::new(),
             },
         );
         db.stages.insert(
@@ -1554,8 +1579,14 @@ mod tests {
                 map_info: String::new(),
                 invitation_books: Vec::new(),
                 invitation_value: None,
-                waves: vec![StageWaveDef { units: vec![LorId::vanilla(2)] }],
+                waves: vec![StageWaveDef {
+                    units: vec![LorId::vanilla(2)],
+                    available_number: 0,
+                }],
                 reward_books: Vec::new(),
+                floor_only: Vec::new(),
+                except_floor: Vec::new(),
+                condition_stages: Vec::new(),
             },
         );
 
@@ -1572,6 +1603,8 @@ mod tests {
             drop_boxes: std::collections::HashMap::new(),
             floors: std::collections::HashMap::new(),
             story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
         };
         snap.cleared_stages.insert(stg_early.clone(), 1);
         snap.cleared_stages.insert(stg_boss.clone(), 1);

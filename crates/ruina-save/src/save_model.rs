@@ -74,6 +74,10 @@ pub struct SaveSnapshot {
     pub drop_boxes: HashMap<LorId, DropBoxEntry>,
     pub floors: HashMap<Sephirah, FloorSaveState>,
     pub story_seen: Vec<String>,
+    #[serde(default)]
+    pub blue_primary_active: bool,
+    #[serde(default)]
+    pub locked_ensemble_floors: Vec<Sephirah>,
 }
 
 pub fn default_save_dir() -> Option<PathBuf> {
@@ -87,10 +91,7 @@ pub fn default_save_dir() -> Option<PathBuf> {
     if dir.is_dir() { Some(dir) } else { None }
 }
 
-pub fn discover_save_slots() -> Vec<PathBuf> {
-    let Some(dir) = default_save_dir() else {
-        return Vec::new();
-    };
+pub fn discover_save_slots_in(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for slot in 1..=5 {
         let p = dir.join(format!("save_slot_{slot}.dat"));
@@ -99,7 +100,7 @@ pub fn discover_save_slots() -> Vec<PathBuf> {
         }
     }
     if out.is_empty()
-        && let Ok(rd) = fs::read_dir(&dir)
+        && let Ok(rd) = fs::read_dir(dir)
     {
         for e in rd.flatten() {
             let p = e.path();
@@ -116,6 +117,25 @@ pub fn discover_save_slots() -> Vec<PathBuf> {
     out
 }
 
+pub fn discover_save_slots() -> Vec<PathBuf> {
+    let Some(dir) = default_save_dir() else {
+        return Vec::new();
+    };
+    discover_save_slots_in(&dir)
+}
+
+pub fn most_recent_save(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths
+        .iter()
+        .max_by_key(|p| {
+            fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        })
+        .cloned()
+        .or_else(|| paths.first().cloned())
+}
+
 pub fn default_save_path() -> Option<PathBuf> {
     if let Some(env_save) = std::env::var_os("RUINA_SAVE_PATH") {
         let p = PathBuf::from(env_save);
@@ -123,7 +143,7 @@ pub fn default_save_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    discover_save_slots().into_iter().next()
+    most_recent_save(&discover_save_slots())
 }
 
 impl SaveFile {
@@ -383,6 +403,33 @@ pub fn extract_snapshot(root: &NrbfValue) -> Result<SaveSnapshot> {
         .filter(|&c| c > 0)
         .unwrap_or_else(|| infer_chapter(&cleared_stages, &opened_sephirah));
 
+    let blue_primary_active = root
+        .get("playHistory")
+        .and_then(|ph| ph.get("Start_TheBlueReverberationPrimaryBattle"))
+        .and_then(|v| v.as_i32())
+        .unwrap_or(0)
+        == 1;
+    let locked_ensemble_floors = if blue_primary_active {
+        [
+            (70001, Sephirah::Malkuth),
+            (70002, Sephirah::Yesod),
+            (70003, Sephirah::Hod),
+            (70004, Sephirah::Netzach),
+            (70005, Sephirah::Tiphereth),
+            (70006, Sephirah::Gebura),
+            (70007, Sephirah::Chesed),
+            (70008, Sephirah::Binah),
+            (70009, Sephirah::Hokma),
+            (70010, Sephirah::Keter),
+        ]
+        .into_iter()
+        .filter(|(id, _)| cleared_stages.get(&LorId::vanilla(*id)).copied().unwrap_or(0) > 0)
+        .map(|(_, seph)| seph)
+        .collect()
+    } else {
+        Vec::new()
+    };
+
     Ok(SaveSnapshot {
         version,
         chapter,
@@ -396,6 +443,8 @@ pub fn extract_snapshot(root: &NrbfValue) -> Result<SaveSnapshot> {
         drop_boxes,
         floors,
         story_seen,
+        blue_primary_active,
+        locked_ensemble_floors,
     })
 }
 
@@ -531,5 +580,45 @@ impl SaveSnapshot {
 
     pub fn is_stage_cleared(&self, id: &LorId) -> bool {
         self.cleared_stages.get(id).copied().unwrap_or(0) > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn most_recent_save_picks_newest_slot() {
+        let dir = std::env::temp_dir().join("ruina_multislot_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let s1 = dir.join("save_slot_1.dat");
+        let s3 = dir.join("save_slot_3.dat");
+        let f1 = fs::File::create(&s1).expect("create slot 1");
+        let f3 = fs::File::create(&s3).expect("create slot 3");
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        f1.set_modified(base).expect("set mtime 1");
+        f3.set_modified(base + Duration::from_secs(60)).expect("set mtime 3");
+        drop(f1);
+        drop(f3);
+
+        let slots = discover_save_slots_in(&dir);
+        assert_eq!(slots.len(), 2);
+        let picked = most_recent_save(&slots).expect("picked slot");
+        assert_eq!(picked, s3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_lor_id_preserves_unknown_modded_package() {
+        let obj = NrbfValue::Dict(vec![
+            ("_id".to_string(), NrbfValue::Int32(999999)),
+            ("pid".to_string(), NrbfValue::Int32(42)),
+        ]);
+        let pkg_table = HashMap::from([(42, "WorkshopMod".to_string())]);
+        let decoded = decode_lor_id(&obj, &pkg_table).expect("decoded LorId");
+        assert_eq!(decoded.id, 999999);
+        assert_eq!(decoded.package_id, "WorkshopMod");
     }
 }

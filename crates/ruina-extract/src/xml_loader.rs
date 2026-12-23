@@ -736,7 +736,7 @@ fn parse_equip_pages(
                         speed_min: 1,
                         speed_max: 4,
                         speed_dice: 1,
-                        passive_cost: 6,
+                        passive_cost: 12,
                         resists: ResistSet::default(),
                         passives: Vec::new(),
                         only_cards: Vec::new(),
@@ -818,15 +818,6 @@ fn parse_equip_pages(
                         b.name = n.clone();
                     }
                     b.name = sanitize_display_text(&b.name);
-                    if b.passive_cost == 6 && b.rarity != Rarity::Common {
-                        b.passive_cost = match b.rarity {
-                            Rarity::Common => 6,
-                            Rarity::Uncommon => 7,
-                            Rarity::Rare => 8,
-                            Rarity::Unique => 9,
-                            Rarity::Special => 9,
-                        };
-                    }
                     out.insert(b.id.clone(), b);
                 }
                 tag.clear();
@@ -921,6 +912,7 @@ fn parse_stages(xml: &str, pkg: &str, loc: &LocBundle, out: &mut HashMap<LorId, 
     let mut cur_wave: Option<StageWaveDef> = None;
     let mut inv_val: Option<i32> = None;
     let mut inv_num: Option<i32> = None;
+    let mut in_condition = false;
     let mut tag = String::new();
 
     loop {
@@ -928,6 +920,7 @@ fn parse_stages(xml: &str, pkg: &str, loc: &LocBundle, out: &mut HashMap<LorId, 
             Ok(Event::Start(e)) => {
                 let n = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if n == "Stage"
+                    && !in_condition
                     && let Some(id) = attr_i32(&e, b"id")
                 {
                     inv_val = None;
@@ -948,9 +941,17 @@ fn parse_stages(xml: &str, pkg: &str, loc: &LocBundle, out: &mut HashMap<LorId, 
                         invitation_value: None,
                         waves: Vec::new(),
                         reward_books: Vec::new(),
+                        floor_only: Vec::new(),
+                        except_floor: Vec::new(),
+                        condition_stages: Vec::new(),
                     });
                 } else if n == "Wave" {
-                    cur_wave = Some(StageWaveDef { units: Vec::new() });
+                    cur_wave = Some(StageWaveDef {
+                        units: Vec::new(),
+                        available_number: 0,
+                    });
+                } else if n == "Condition" {
+                    in_condition = true;
                 } else if n == "Invitation"
                     && let Some(s) = cur.as_mut()
                     && attr_str(&e, b"Combine").as_deref() == Some("BookValue")
@@ -972,6 +973,35 @@ fn parse_stages(xml: &str, pkg: &str, loc: &LocBundle, out: &mut HashMap<LorId, 
                         "FloorNum" => s.floor_num = v.parse().unwrap_or(1),
                         "MapInfo" => s.map_info = v.to_string(),
                         "StageType" => s.is_creature = v.eq_ignore_ascii_case("Creature"),
+                        "AvailableUnit" => {
+                            if let (Some(w), Ok(avail)) = (cur_wave.as_mut(), v.parse::<i32>()) {
+                                w.available_number = avail;
+                            }
+                        }
+                        "FloorOnly" => {
+                            if let Some(seph) = Sephirah::from_str_any(v)
+                                && !s.floor_only.contains(&seph)
+                            {
+                                s.floor_only.push(seph);
+                            }
+                        }
+                        "ExceptFloor" => {
+                            if let Some(seph) = Sephirah::from_str_any(v)
+                                && !s.except_floor.contains(&seph)
+                            {
+                                s.except_floor.push(seph);
+                            }
+                        }
+                        "Stage" if in_condition => {
+                            if let Ok(sid) = v.parse::<i32>() {
+                                s.condition_stages.push(make_id(sid, pkg));
+                            }
+                        }
+                        "RewardItems" => {
+                            if let Ok(bid) = v.parse::<i32>() {
+                                s.reward_books.push(make_id(bid, pkg));
+                            }
+                        }
                         "Unit" => {
                             if let (Some(w), Ok(uid)) = (cur_wave.as_mut(), v.parse::<i32>()) {
                                 w.units.push(make_id(uid, pkg));
@@ -990,12 +1020,13 @@ fn parse_stages(xml: &str, pkg: &str, loc: &LocBundle, out: &mut HashMap<LorId, 
             }
             Ok(Event::End(e)) => {
                 match e.local_name().as_ref() {
+                    b"Condition" => in_condition = false,
                     b"Wave" => {
                         if let (Some(s), Some(w)) = (cur.as_mut(), cur_wave.take()) {
                             s.waves.push(w);
                         }
                     }
-                    b"Stage" => {
+                    b"Stage" if !in_condition => {
                         if let Some(mut s) = cur.take() {
                             if let (Some(v), Some(n)) = (inv_val, inv_num) {
                                 s.invitation_value = Some((v, n));

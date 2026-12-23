@@ -39,6 +39,9 @@ struct TargetProfile {
     enemy_has_ranged: bool,
     enemy_max_speed_dice: i32,
     total_enemies: usize,
+    enemy_has_counter_dice: bool,
+    enemy_copies_player_deck: bool,
+    enemy_avg_top_die: f32,
 }
 
 impl Default for TargetProfile {
@@ -57,7 +60,32 @@ impl Default for TargetProfile {
             enemy_has_ranged: false,
             enemy_max_speed_dice: 1,
             total_enemies: 3,
+            enemy_has_counter_dice: false,
+            enemy_copies_player_deck: false,
+            enemy_avg_top_die: 5.0,
         }
+    }
+}
+
+pub fn deployable_librarians(
+    snap: &SaveSnapshot,
+    seph: Sephirah,
+    target_stage: Option<&StageDef>,
+) -> usize {
+    let unlocked = snap.unlocked_librarians(seph).max(1);
+    let red_mist_cleared = snap.is_stage_cleared(&LorId::vanilla(50009));
+    let selectable = if let Some(stg) = target_stage {
+        (0..unlocked)
+            .filter(|&idx| !stg.is_unit_locked_in_battle_setting(seph, idx, red_mist_cleared))
+            .count()
+            .max(1)
+    } else {
+        unlocked
+    };
+    if let Some(cap) = target_stage.and_then(|s| s.max_deployable_librarians()) {
+        selectable.min(cap).max(1)
+    } else {
+        selectable
     }
 }
 
@@ -67,10 +95,20 @@ pub fn build_current_squad(
     seph: Sephirah,
     pinned_units: &[bool],
 ) -> FloorSquad {
-    let count = snap.unlocked_librarians(seph).max(1);
-    let mut librarians = Vec::with_capacity(count);
+    build_current_squad_limited(db, snap, seph, pinned_units, None)
+}
+
+pub fn build_current_squad_limited(
+    db: &GameDatabase,
+    snap: &SaveSnapshot,
+    seph: Sephirah,
+    pinned_units: &[bool],
+    max_units: Option<usize>,
+) -> FloorSquad {
+    let unlocked = snap.unlocked_librarians(seph).max(1);
+    let mut librarians = Vec::with_capacity(unlocked);
     if let Some(fl) = snap.floors.get(&seph) {
-        for (idx, u) in fl.units.iter().take(count).enumerate() {
+        for (idx, u) in fl.units.iter().take(unlocked).enumerate() {
             let book = snap
                 .owned_books
                 .iter()
@@ -128,12 +166,15 @@ pub fn build_current_squad(
                 unit_index: idx,
                 name: resolved_name,
                 pinned: pinned_units.get(idx).copied().unwrap_or(false),
+                is_reserve: max_units.is_some_and(|cap| idx >= cap),
+                is_locked: false,
                 key_page_id: kp_id,
                 key_page_instance_id: kp_inst,
                 attributed_donor_instances: donors,
                 attributed_passive_ids: passives,
                 attributed_passive_sources: passive_sources,
                 deck,
+                extra_decks: Vec::new(),
             });
         }
     }
@@ -152,11 +193,12 @@ pub fn optimize_floor_squad(
     pinned_units: &[bool],
     theorycraft_all: bool,
 ) -> OptimizationResult {
-    let current_squad = build_current_squad(db, snap, seph, pinned_units);
+    let deploy_cap = target_stage.and_then(|s| s.max_deployable_librarians());
+    let current_squad = build_current_squad_limited(db, snap, seph, pinned_units, deploy_cap);
     let target = build_target_profile(db, target_stage);
     let (floor_bias, synergy_note) = sephirah_synergy_bias(db, snap, seph);
 
-    // 1. Track global pool: cards & key pages already locked by pinned librarians or equipped on OTHER floors.
+    // 1. Track global pool: cards & key pages already locked by pinned librarians, Ensemble-locked floors, or PT stances.
     let mut available_cards = if theorycraft_all {
         let mut all = HashMap::new();
         for (id, c) in &db.combat_pages {
@@ -169,24 +211,27 @@ pub fn optimize_floor_squad(
         snap.total_owned_cards.clone()
     };
 
-    // Every reception may borrow the best gear from non-participating idle floors and unequipped books;
-    // only pinned librarians, locked Patron Key Pages, and Purple Tear extra stances lock gear/cards up front.
     let mut locked_instances: HashSet<i32> = HashSet::new();
     reserve_locked_books_and_extra_stances(
         db,
         snap,
+        Some(seph),
         &mut locked_instances,
         &mut available_cards,
         theorycraft_all,
     );
 
-    // Reserve pinned librarians and locked Patrons (Binah/Black Silence/fixed decks) on this floor
+    // Reserve pinned librarians, locked Patrons (Binah/Black Silence/fixed decks), and stage-locked units
+    let red_mist_cleared = snap.is_stage_cleared(&LorId::vanilla(50009));
     let mut optimal_libs = current_squad.librarians.clone();
     let mut locked_patrons = vec![false; optimal_libs.len()];
-    for (idx, lib) in optimal_libs.iter().enumerate() {
+    for (idx, lib) in optimal_libs.iter_mut().enumerate() {
+        lib.is_locked = target_stage.is_some_and(|stg| {
+            stg.is_unit_locked_in_battle_setting(seph, lib.unit_index, red_mist_cleared)
+        });
         let locked_patron = is_locked_patron_librarian(db, snap, seph, lib);
         locked_patrons[idx] = locked_patron;
-        if lib.pinned || locked_patron {
+        if lib.pinned || locked_patron || lib.is_locked {
             if lib.key_page_instance_id > 0 {
                 locked_instances.insert(lib.key_page_instance_id);
             }
@@ -195,7 +240,11 @@ pub fn optimize_floor_squad(
                     locked_instances.insert(d);
                 }
             }
-            if !theorycraft_all && (lib.pinned || lib.key_page_instance_id > 0) {
+            // Do not reserve cards on stage-locked non-fixed units so active deployable allies can use them.
+            if !theorycraft_all
+                && (lib.pinned || (locked_patron && !lib.is_locked))
+                && (lib.pinned || lib.key_page_instance_id > 0)
+            {
                 for cid in &lib.deck {
                     if let Some(cnt) = available_cards.get_mut(cid) {
                         *cnt = cnt.saturating_sub(1);
@@ -205,84 +254,105 @@ pub fn optimize_floor_squad(
         }
     }
 
-    // 2. Assign best Key Pages to unpinned, unlocked librarians
-    let discard_cards_available = count_discard_cards(db, &available_cards);
-    let mut candidate_books: Vec<(&OwnedBookInstance, &KeyPage, f32)> = snap
-        .owned_books
-        .iter()
-        .filter(|b| !b.is_black_silence && b.instance_id > 0 && !locked_instances.contains(&b.instance_id))
-        .filter_map(|b| {
-            let kp = db.key_pages.get(&b.book_id)?;
-            if !kp.can_equip || is_fixed_deck_kp(kp) {
-                return None;
-            }
-            let s = score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available);
-            Some((b, kp, s))
-        })
-        .collect();
-    candidate_books.sort_by(|a, b| b.2.total_cmp(&a.2));
-
-    for (idx, lib) in optimal_libs.iter_mut().enumerate() {
-        if lib.pinned || locked_patrons[idx] {
-            continue;
-        }
-        if let Some((best_b, _, _)) = candidate_books
+    // 2. Priority-tiered equipping: Active starting slots first, Reserve bench slots second
+    // so reserves never steal top Key Pages, Passives, or Combat Pages, and no librarian is left naked.
+    let target_dmg_mults = [target.slash_mult, target.pierce_mult, target.blunt_mult];
+    for reserve_tier in [false, true] {
+        let discard_cards_available = count_discard_cards(db, &available_cards);
+        let mut candidate_books: Vec<(&OwnedBookInstance, &KeyPage, f32)> = snap
+            .owned_books
             .iter()
-            .find(|(b, kp, _)| {
-                !locked_instances.contains(&b.instance_id)
-                    && can_unit_equip_key_page(kp, seph, lib.unit_index)
+            .filter(|b| !b.is_black_silence && b.instance_id > 0 && !locked_instances.contains(&b.instance_id))
+            .filter_map(|b| {
+                let kp = db.key_pages.get(&b.book_id)?;
+                if !kp.can_equip || is_fixed_deck_kp(kp) {
+                    return None;
+                }
+                let s = score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available);
+                Some((b, kp, s))
             })
-        {
-            lib.key_page_id = best_b.book_id.clone();
-            lib.key_page_instance_id = best_b.instance_id;
-            locked_instances.insert(best_b.instance_id);
-        }
-    }
+            .collect();
+        candidate_books.sort_by(|a, b| b.2.total_cmp(&a.2));
 
-    // 3. Attribute best Passives from remaining unused donor books
-    for lib in &mut optimal_libs {
-        if lib.pinned {
-            continue;
+        for (idx, lib) in optimal_libs.iter_mut().enumerate() {
+            if lib.is_reserve != reserve_tier || lib.pinned || locked_patrons[idx] || lib.is_locked {
+                continue;
+            }
+            if let Some((best_b, _, _)) = candidate_books
+                .iter()
+                .find(|(b, kp, _)| {
+                    !locked_instances.contains(&b.instance_id)
+                        && can_unit_equip_key_page(kp, seph, lib.unit_index)
+                })
+            {
+                lib.key_page_id = best_b.book_id.clone();
+                lib.key_page_instance_id = best_b.instance_id;
+                locked_instances.insert(best_b.instance_id);
+            }
         }
-        let Some(kp) = db.key_pages.get(&lib.key_page_id) else {
-            continue;
-        };
-        let discard_ready = key_page_is_discard_dependent(db, kp) && discard_cards_available >= 2;
-        let (donors, passives, passive_sources) = pick_best_passives(
-            db,
-            kp,
-            snap.chapter,
-            &snap.owned_books,
-            &mut locked_instances,
-            &floor_bias,
-            mode,
-            target.total_enemies,
-            target.long_fight,
-            discard_ready,
-        );
-        lib.attributed_donor_instances = donors;
-        lib.attributed_passive_ids = passives;
-        lib.attributed_passive_sources = passive_sources;
-    }
 
-    // 4. Build optimal 9-card decks simultaneously across unpinned, non-fixed librarians
-    for (idx, lib) in optimal_libs.iter_mut().enumerate() {
-        if lib.pinned || locked_patrons[idx] {
-            continue;
+        for lib in &mut optimal_libs {
+            if lib.is_reserve != reserve_tier || lib.pinned || lib.is_locked {
+                continue;
+            }
+            let Some(kp) = db.key_pages.get(&lib.key_page_id) else {
+                continue;
+            };
+            let discard_ready = key_page_is_discard_dependent(db, kp) && discard_cards_available >= 2;
+            let (donors, passives, passive_sources) = pick_best_passives(
+                db,
+                kp,
+                snap.chapter,
+                &snap.owned_books,
+                &mut locked_instances,
+                &floor_bias,
+                target_dmg_mults,
+                mode,
+                target.total_enemies,
+                target.long_fight,
+                discard_ready,
+                target.enemy_copies_player_deck,
+            );
+            lib.attributed_donor_instances = donors;
+            lib.attributed_passive_ids = passives;
+            lib.attributed_passive_sources = passive_sources;
         }
-        let kp = db.key_pages.get(&lib.key_page_id);
-        let deck = build_optimal_deck(
-            db,
-            kp,
-            &lib.attributed_passive_ids,
-            &mut available_cards,
-            &target,
-            &floor_bias,
-            mode,
-            snap.chapter,
-            theorycraft_all,
-        );
-        lib.deck = deck;
+
+        for (idx, lib) in optimal_libs.iter_mut().enumerate() {
+            if lib.is_reserve != reserve_tier || lib.pinned || locked_patrons[idx] || lib.is_locked {
+                continue;
+            }
+            let kp = db.key_pages.get(&lib.key_page_id);
+            if is_purple_tear_key_page(kp) {
+                let (slash_deck, extra_stances) = build_purple_tear_stances(
+                    db,
+                    kp,
+                    &lib.attributed_passive_ids,
+                    &mut available_cards,
+                    &target,
+                    &floor_bias,
+                    mode,
+                    snap.chapter,
+                    theorycraft_all,
+                );
+                lib.deck = slash_deck;
+                lib.extra_decks = extra_stances;
+            } else {
+                let deck = build_optimal_deck(
+                    db,
+                    kp,
+                    &lib.attributed_passive_ids,
+                    &mut available_cards,
+                    &target,
+                    &floor_bias,
+                    mode,
+                    snap.chapter,
+                    theorycraft_all,
+                );
+                lib.deck = deck;
+                lib.extra_decks.clear();
+            }
+        }
     }
 
     let optimal_squad = FloorSquad {
@@ -310,6 +380,67 @@ struct FloorBias {
     bleed_w: f32,
     smoke_w: f32,
     charge_w: f32,
+}
+
+fn is_purple_tear_key_page(kp: Option<&KeyPage>) -> bool {
+    kp.is_some_and(|k| {
+        k.id.package_id.is_empty()
+            && (k.id.id == 250035
+                || k.passives
+                    .iter()
+                    .any(|p| p.id.id == 250027 || p.id.id == 250035))
+    })
+}
+
+/// Generates Purple Tear's 4 stance decks (Slash, Pierce, Blunt, Guard) from the shared
+/// global inventory pool, matching vanilla `DeckModel.AddCardFromInventory` rules.
+#[allow(clippy::too_many_arguments)]
+fn build_purple_tear_stances(
+    db: &GameDatabase,
+    kp: Option<&KeyPage>,
+    passive_ids: &[LorId],
+    available_cards: &mut HashMap<LorId, usize>,
+    target: &TargetProfile,
+    base_bias: &FloorBias,
+    mode: Playstyle,
+    chapter: i32,
+    theorycraft_all: bool,
+) -> (Vec<LorId>, Vec<Vec<LorId>>) {
+    let stance_biases = [
+        // 0: Slash
+        FloorBias { slash_w: 2.6, pierce_w: 0.7, blunt_w: 0.7, ..base_bias.clone() },
+        // 1: Pierce
+        FloorBias { slash_w: 0.7, pierce_w: 2.6, blunt_w: 0.7, ..base_bias.clone() },
+        // 2: Blunt
+        FloorBias { slash_w: 0.7, pierce_w: 0.7, blunt_w: 2.6, ..base_bias.clone() },
+        // 3: Guard / Defense
+        FloorBias {
+            slash_w: 0.6,
+            pierce_w: 0.6,
+            blunt_w: 0.6,
+            block_w: 2.6,
+            evade_w: 2.0,
+            ..base_bias.clone()
+        },
+    ];
+    let mut decks: Vec<Vec<LorId>> = stance_biases
+        .iter()
+        .map(|bias| {
+            build_optimal_deck(
+                db,
+                kp,
+                passive_ids,
+                available_cards,
+                target,
+                bias,
+                mode,
+                chapter,
+                theorycraft_all,
+            )
+        })
+        .collect();
+    let slash_deck = decks.remove(0);
+    (slash_deck, decks)
 }
 
 fn sephirah_synergy_bias(db: &GameDatabase, snap: &SaveSnapshot, seph: Sephirah) -> (FloorBias, String) {
@@ -381,11 +512,19 @@ fn rank_unlocked_floors(
     snap: &SaveSnapshot,
     target_stage: Option<&StageDef>,
 ) -> Vec<RankedFloor> {
-    let mut unlocked: Vec<Sephirah> = Sephirah::ALL
+    let opened: Vec<Sephirah> = Sephirah::ALL
         .iter()
         .copied()
         .filter(|s| snap.opened_sephirah.contains(s))
         .collect();
+    let mut unlocked: Vec<Sephirah> = opened
+        .iter()
+        .copied()
+        .filter(|s| target_stage.is_none_or(|stg| stg.allows_floor(*s)))
+        .collect();
+    if unlocked.is_empty() {
+        unlocked = opened;
+    }
     if unlocked.is_empty() {
         unlocked.push(Sephirah::Keter);
     }
@@ -396,26 +535,81 @@ fn rank_unlocked_floors(
     let mut ranked: Vec<RankedFloor> = unlocked
         .into_iter()
         .map(|f| {
-            let libs = snap.unlocked_librarians(f).max(1);
+            let libs = deployable_librarians(snap, f, target_stage);
+            let unlocked_total = snap.unlocked_librarians(f);
             let lvl = snap.floors.get(&f).map(|fl| fl.level).unwrap_or(1);
             let abnos = db
                 .abno_cards
                 .iter()
                 .filter(|a| a.sephirah == f && a.floor_level <= lvl)
                 .count();
+            let floor_egos = db.ego_cards.iter().filter(|(s, _)| *s == f).count();
+            let unlocked_egos = if lvl >= 6 {
+                floor_egos
+            } else if lvl == 5 {
+                floor_egos.div_ceil(2)
+            } else {
+                0
+            };
             let (bias, _) = sephirah_synergy_bias(db, snap, f);
-            let synergy = (bias.slash_w - 1.0) * target.slash_mult * 14.0
-                + (bias.pierce_w - 1.0) * target.pierce_mult * 14.0
-                + (bias.blunt_w - 1.0) * target.blunt_mult * 14.0
+            let dmg_synergy = |w: f32, mult: f32| -> f32 {
+                if w <= 1.0 {
+                    0.0
+                } else if mult < 0.9 {
+                    // Penalize floors whose signature damage type is resisted by the target
+                    (w - 1.0) * (mult - 0.9) * 60.0
+                } else {
+                    (w - 1.0) * mult * 14.0
+                }
+            };
+            let synergy = dmg_synergy(bias.slash_w, target.slash_mult)
+                + dmg_synergy(bias.pierce_w, target.pierce_mult)
+                + dmg_synergy(bias.blunt_w, target.blunt_mult)
                 + (bias.block_w - 1.0)
                     * if target.prefer_block_over_evade { 16.0 } else { 6.0 }
-                + if multi_wave && matches!(f, Sephirah::Netzach | Sephirah::Malkuth) {
+                + if multi_wave && f == Sephirah::Netzach {
+                    // Netzach's team-wide HP/BP sustain excels in multi-wave DoT/attrition boss fights.
+                    12.0
+                } else if multi_wave && f == Sephirah::Malkuth {
                     4.0
                 } else {
                     0.0
                 }
                 + if f == Sephirah::Keter { 4.0 } else { 0.0 };
-            let score = (libs as f32) * 100.0 + (lvl as f32) * 18.0 + (abnos as f32) * 2.5 + synergy;
+            let realized_bonus = if lvl >= 6 {
+                40.0 + (unlocked_egos as f32) * 4.0
+            } else if lvl >= 5 {
+                15.0
+            } else {
+                0.0
+            };
+            let low_lvl_penalty = if lvl <= 1 {
+                -45.0
+            } else if lvl == 2 {
+                -20.0
+            } else {
+                0.0
+            };
+            let is_red_mist_stage = target_stage.is_some_and(|s| s.id.id == 50009);
+            let boss_counter_bonus = if is_red_mist_stage {
+                match f {
+                    // Binah brings Degraded Pillar/Lock/Fairy/Shockwave directly countering Kali (50009).
+                    Sephirah::Binah => 260.0,
+                    // Keter keeps 5/5 unlocked deployables and strong generalist finisher value.
+                    Sephirah::Keter => 60.0,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            let score = (libs as f32) * 100.0
+                + (lvl as f32) * 26.0
+                + (abnos as f32) * 3.5
+                + realized_bonus
+                + low_lvl_penalty
+                + (unlocked_total as f32) * 4.0
+                + synergy
+                + boss_counter_bonus;
             RankedFloor {
                 floor: f,
                 libs,
@@ -445,6 +639,20 @@ pub fn select_best_floor(
             mission_note: None,
             locked_by_abno: true,
         };
+    }
+
+    if let Some(stg) = target_stage {
+        let only = stg.effective_floor_only();
+        if only.len() == 1 {
+            let f = only[0];
+            return FloorRecommendation {
+                floor: f,
+                backup_floor: None,
+                reason: format!("Locked to {} — stage floor restriction", f.short_name()),
+                mission_note: None,
+                locked_by_abno: true,
+            };
+        }
     }
 
     let ranked = rank_unlocked_floors(db, snap, target_stage);
@@ -535,6 +743,22 @@ pub fn select_best_floor(
     }
 }
 
+fn stage_forces_random_floor_teleport(db: &GameDatabase, stg: &StageDef) -> bool {
+    if stg.id.id == 50012 {
+        return true;
+    }
+    stg.waves.iter().flat_map(|w| w.units.iter()).any(|uid| {
+        db.enemy_units
+            .get(uid)
+            .and_then(|eu| {
+                db.enemy_key_pages
+                    .get(&eu.book_id)
+                    .or_else(|| db.key_pages.get(&eu.book_id))
+            })
+            .is_some_and(|kp| kp.passives.iter().any(|p| p.id.id == 250227))
+    })
+}
+
 pub fn pick_backup_floors(
     db: &GameDatabase,
     snap: &SaveSnapshot,
@@ -547,13 +771,22 @@ pub fn pick_backup_floors(
     if stg.floor_num <= 1 || stg.is_creature {
         return Vec::new();
     }
+    let forces_teleport = stage_forces_random_floor_teleport(db, stg);
     let want = (stg.floor_num - 1).max(0) as usize;
-    rank_unlocked_floors(db, snap, target_stage)
+    let iter = rank_unlocked_floors(db, snap, target_stage)
         .into_iter()
-        .filter(|r| r.floor != primary_floor)
-        .take(want)
-        .map(|r| r.floor)
-        .collect()
+        .filter(|r| {
+            r.floor != primary_floor
+                && !(snap.blue_primary_active && snap.locked_ensemble_floors.contains(&r.floor))
+                && !(forces_teleport && matches!(r.floor, Sephirah::Chesed | Sephirah::Hokma))
+        })
+        .map(|r| r.floor);
+    if forces_teleport {
+        // PassiveAbility_250227 teleports to any available floor except Chesed/Hokma/current, so equip all of them.
+        iter.collect()
+    } else {
+        iter.take(want).collect()
+    }
 }
 
 /// Equips `backup_floors` (up to `stage.floor_num - 1`) strictly from leftover gear not used
@@ -572,6 +805,7 @@ pub fn optimize_backup_floor_squads(
     }
 
     let target = build_target_profile(db, target_stage);
+    let target_dmg_mults = [target.slash_mult, target.pierce_mult, target.blunt_mult];
     let mut available_cards = if theorycraft_all {
         let mut all = HashMap::new();
         for (id, c) in &db.combat_pages {
@@ -588,6 +822,7 @@ pub fn optimize_backup_floor_squads(
     reserve_locked_books_and_extra_stances(
         db,
         snap,
+        Some(primary_squad.sephirah),
         &mut locked_instances,
         &mut available_cards,
         theorycraft_all,
@@ -615,89 +850,114 @@ pub fn optimize_backup_floor_squads(
 
     let mut out = Vec::new();
     for &backup_floor in backup_floors {
-        if backup_floor == primary_squad.sephirah || !snap.opened_sephirah.contains(&backup_floor) {
+        if backup_floor == primary_squad.sephirah
+            || !snap.opened_sephirah.contains(&backup_floor)
+            || (snap.blue_primary_active && snap.locked_ensemble_floors.contains(&backup_floor))
+        {
             continue;
         }
         let (floor_bias, _) = sephirah_synergy_bias(db, snap, backup_floor);
-        let discard_cards_available = count_discard_cards(db, &available_cards);
-        let mut candidate_books: Vec<(&OwnedBookInstance, &KeyPage, f32)> = snap
-            .owned_books
-            .iter()
-            .filter(|b| !b.is_black_silence && b.instance_id > 0 && !locked_instances.contains(&b.instance_id))
-            .filter_map(|b| {
-                let kp = db.key_pages.get(&b.book_id)?;
-                if !kp.can_equip || is_fixed_deck_kp(kp) {
-                    return None;
-                }
-                Some((b, kp, score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available)))
-            })
-            .collect();
-        candidate_books.sort_by(|a, b| b.2.total_cmp(&a.2));
-
-        let template = build_current_squad(db, snap, backup_floor, &[]);
+        let template = build_current_squad_limited(
+            db,
+            snap,
+            backup_floor,
+            &[],
+            target_stage.and_then(|s| s.max_deployable_librarians()),
+        );
         let mut equipped_libs = Vec::new();
 
-        for mut lib in template.librarians {
-            if is_locked_patron_librarian(db, snap, backup_floor, &lib) {
-                if !theorycraft_all && lib.key_page_instance_id > 0 {
-                    for cid in &lib.deck {
-                        if let Some(cnt) = available_cards.get_mut(cid) {
-                            *cnt = cnt.saturating_sub(1);
+        let red_mist_cleared = snap.is_stage_cleared(&LorId::vanilla(50009));
+        for reserve_tier in [false, true] {
+            let discard_cards_available = count_discard_cards(db, &available_cards);
+            let mut candidate_books: Vec<(&OwnedBookInstance, &KeyPage, f32)> = snap
+                .owned_books
+                .iter()
+                .filter(|b| !b.is_black_silence && b.instance_id > 0 && !locked_instances.contains(&b.instance_id))
+                .filter_map(|b| {
+                    let kp = db.key_pages.get(&b.book_id)?;
+                    if !kp.can_equip || is_fixed_deck_kp(kp) {
+                        return None;
+                    }
+                    Some((b, kp, score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available)))
+                })
+                .collect();
+            candidate_books.sort_by(|a, b| b.2.total_cmp(&a.2));
+
+            for mut lib in template.librarians.iter().filter(|l| l.is_reserve == reserve_tier).cloned() {
+                lib.is_locked = target_stage.is_some_and(|stg| {
+                    stg.is_unit_locked_in_battle_setting(backup_floor, lib.unit_index, red_mist_cleared)
+                });
+                if lib.is_locked {
+                    if lib.key_page_instance_id > 0 {
+                        locked_instances.insert(lib.key_page_instance_id);
+                    }
+                    equipped_libs.push(lib);
+                    continue;
+                }
+                if is_locked_patron_librarian(db, snap, backup_floor, &lib) {
+                    if !theorycraft_all && lib.key_page_instance_id > 0 {
+                        for cid in &lib.deck {
+                            if let Some(cnt) = available_cards.get_mut(cid) {
+                                *cnt = cnt.saturating_sub(1);
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
-            let Some((best_b, kp, _)) = candidate_books
-                .iter()
-                .find(|(b, kp, _)| {
-                    !locked_instances.contains(&b.instance_id)
-                        && can_unit_equip_key_page(kp, backup_floor, lib.unit_index)
-                })
-                .copied()
-            else {
-                break;
-            };
+                let Some((best_b, kp, _)) = candidate_books
+                    .iter()
+                    .find(|(b, kp, _)| {
+                        !locked_instances.contains(&b.instance_id)
+                            && can_unit_equip_key_page(kp, backup_floor, lib.unit_index)
+                    })
+                    .copied()
+                else {
+                    break;
+                };
 
-            let mut trial_locked = locked_instances.clone();
-            trial_locked.insert(best_b.instance_id);
-            let discard_ready = key_page_is_discard_dependent(db, kp) && discard_cards_available >= 2;
-            let (donors, passives, passive_sources) = pick_best_passives(
-                db,
-                kp,
-                snap.chapter,
-                &snap.owned_books,
-                &mut trial_locked,
-                &floor_bias,
-                mode,
-                target.total_enemies,
-                target.long_fight,
-                discard_ready,
-            );
-            let mut trial_cards = available_cards.clone();
-            let deck = build_optimal_deck(
-                db,
-                Some(kp),
-                &passives,
-                &mut trial_cards,
-                &target,
-                &floor_bias,
-                mode,
-                snap.chapter,
-                theorycraft_all,
-            );
-            if deck.len() == 9 {
-                locked_instances = trial_locked;
-                available_cards = trial_cards;
-                lib.key_page_id = best_b.book_id.clone();
-                lib.key_page_instance_id = best_b.instance_id;
-                lib.attributed_donor_instances = donors;
-                lib.attributed_passive_ids = passives;
-                lib.attributed_passive_sources = passive_sources;
-                lib.deck = deck;
-                equipped_libs.push(lib);
+                let mut trial_locked = locked_instances.clone();
+                trial_locked.insert(best_b.instance_id);
+                let discard_ready = key_page_is_discard_dependent(db, kp) && discard_cards_available >= 2;
+                let (donors, passives, passive_sources) = pick_best_passives(
+                    db,
+                    kp,
+                    snap.chapter,
+                    &snap.owned_books,
+                    &mut trial_locked,
+                    &floor_bias,
+                    target_dmg_mults,
+                    mode,
+                    target.total_enemies,
+                    target.long_fight,
+                    discard_ready,
+                    target.enemy_copies_player_deck,
+                );
+                let mut trial_cards = available_cards.clone();
+                let deck = build_optimal_deck(
+                    db,
+                    Some(kp),
+                    &passives,
+                    &mut trial_cards,
+                    &target,
+                    &floor_bias,
+                    mode,
+                    snap.chapter,
+                    theorycraft_all,
+                );
+                if deck.len() == 9 {
+                    locked_instances = trial_locked;
+                    available_cards = trial_cards;
+                    lib.key_page_id = best_b.book_id.clone();
+                    lib.key_page_instance_id = best_b.instance_id;
+                    lib.attributed_donor_instances = donors;
+                    lib.attributed_passive_ids = passives;
+                    lib.attributed_passive_sources = passive_sources;
+                    lib.deck = deck;
+                    equipped_libs.push(lib);
+                }
             }
         }
+        equipped_libs.sort_by_key(|l| l.unit_index);
 
         if !equipped_libs.is_empty() {
             out.push(FloorSquad {
@@ -742,6 +1002,9 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
     let mut raw_enemies = 0usize;
     let mut killable_enemies = 0usize;
     let mut total_enemy_hp = 0i32;
+    let mut enemy_has_counter_dice = false;
+    let mut enemy_copies_player_deck = stg.id.id == 209002;
+    let mut top_die_avgs: Vec<f32> = Vec::new();
 
     for w in &stg.waves {
         for uid in &w.units {
@@ -755,6 +1018,14 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
                     total_enemy_hp += kp.hp;
                     if !is_immortal_enemy_kp(db, kp) {
                         killable_enemies += 1;
+                    }
+                    if kp.passives.iter().any(|p| {
+                        matches!(p.id.id, 250222 | 170002 | 240101 | 240025 | 1302012)
+                    }) {
+                        enemy_has_counter_dice = true;
+                    }
+                    if kp.passives.iter().any(|p| p.id.id == 902021) {
+                        enemy_copies_player_deck = true;
                     }
                     s_sum += kp.resists.slash_hp.multiplier();
                     p_sum += kp.resists.pierce_hp.multiplier();
@@ -788,13 +1059,23 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
                             if c.range == CardRange::Far {
                                 enemy_has_ranged = true;
                             }
+                            let mut card_top_atk = 0.0f32;
                             for d in &c.dice {
+                                if d.btype == BehaviourType::Standby {
+                                    enemy_has_counter_dice = true;
+                                }
+                                if d.btype == BehaviourType::Atk {
+                                    card_top_atk = card_top_atk.max(d.avg());
+                                }
                                 match d.detail {
                                     BehaviourDetail::Slash => atk_counts[0] += 1.0,
                                     BehaviourDetail::Penetrate => atk_counts[1] += 1.0,
                                     BehaviourDetail::Hit => atk_counts[2] += 1.0,
                                     _ => {}
                                 }
+                            }
+                            if card_top_atk > 0.0 {
+                                top_die_avgs.push(card_top_atk);
                             }
                         }
                     }
@@ -805,12 +1086,20 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
         }
     }
 
+    let enemy_avg_top_die = if top_die_avgs.is_empty() {
+        5.0
+    } else {
+        top_die_avgs.sort_by(|a, b| b.total_cmp(a));
+        let take_n = top_die_avgs.len().min(3);
+        top_die_avgs[..take_n].iter().sum::<f32>() / take_n as f32
+    };
     let total_enemies = if raw_enemies > 0 { killable_enemies } else { 3 };
     let is_kod = stg.id.id == 205002 || stg.map_info.to_ascii_lowercase().contains("knightofdespair");
     if is_kod {
         enemy_has_ranged = true;
     }
     let long_fight = stg.waves.len() >= 3
+        || (stg.waves.len() >= 2 && (stg.chapter >= 5 || total_enemy_hp >= 220))
         || (stg.is_creature && (stg.chapter >= 4 || total_enemy_hp >= 180));
     if n == 0.0 {
         return TargetProfile {
@@ -821,6 +1110,8 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
             enemy_has_ranged,
             enemy_max_speed_dice,
             total_enemies,
+            enemy_has_counter_dice,
+            enemy_avg_top_die,
             ..TargetProfile::default()
         };
     }
@@ -850,6 +1141,9 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
         enemy_has_ranged,
         enemy_max_speed_dice,
         total_enemies,
+        enemy_has_counter_dice,
+        enemy_copies_player_deck,
+        enemy_avg_top_die,
     }
 }
 
@@ -905,16 +1199,48 @@ fn can_unit_equip_key_page(kp: &KeyPage, seph: Sephirah, unit_index: usize) -> b
 fn reserve_locked_books_and_extra_stances(
     db: &GameDatabase,
     snap: &SaveSnapshot,
+    current_floor: Option<Sephirah>,
     locked_instances: &mut HashSet<i32>,
     available_cards: &mut HashMap<LorId, usize>,
     theorycraft_all: bool,
 ) {
+    let mut ensemble_locked_insts: HashSet<i32> = HashSet::new();
+    if snap.blue_primary_active {
+        for &locked_floor in &snap.locked_ensemble_floors {
+            if Some(locked_floor) == current_floor {
+                continue;
+            }
+            if let Some(fl) = snap.floors.get(&locked_floor) {
+                for u in &fl.units {
+                    if u.book_instance_id > 0 {
+                        locked_instances.insert(u.book_instance_id);
+                        ensemble_locked_insts.insert(u.book_instance_id);
+                    }
+                }
+            }
+        }
+    }
+
     for b in &snap.owned_books {
         // Reserve cards locked in Purple Tear extra stance decks (deck2..deck4)
         if !theorycraft_all && b.deck.len() > 9 {
             for cid in &b.deck[9..] {
                 if let Some(cnt) = available_cards.get_mut(cid) {
                     *cnt = cnt.saturating_sub(1);
+                }
+            }
+        }
+        if ensemble_locked_insts.contains(&b.instance_id) {
+            for &d in &b.donor_book_instance_ids {
+                if d > 0 {
+                    locked_instances.insert(d);
+                }
+            }
+            if !theorycraft_all {
+                for cid in b.deck.iter().take(9) {
+                    if let Some(cnt) = available_cards.get_mut(cid) {
+                        *cnt = cnt.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -982,15 +1308,85 @@ fn is_thumb_key_page(db: &GameDatabase, kp: &KeyPage) -> bool {
             .any(|p| db.passives.get(&p.id).is_some_and(is_thumb_ammo_passive))
 }
 
+fn is_all_light_cost_card(card: &CombatPage) -> bool {
+    if card.id.id == 611005 || card.script.eq_ignore_ascii_case("yanSword") {
+        return true;
+    }
+    let low = card_text_lower(card);
+    low.contains("cost equal to")
+        || low.contains("cost is equal to")
+        || (low.contains("max light") && low.contains("cost"))
+        || low.contains("all remaining light")
+}
+
+fn is_singleton_payoff_card(card: &CombatPage) -> bool {
+    if card.is_singleton_card() {
+        return true;
+    }
+    let sc = card.script.to_ascii_lowercase();
+    if sc.contains("highlander") || sc.contains("onlyone") || sc.contains("unlock") {
+        return true;
+    }
+    card_text_lower(card).contains("singleton")
+}
+
+fn is_index_singleton_kp(kp: Option<&KeyPage>, passives: &[&PassiveDef]) -> bool {
+    kp.is_some_and(|k| {
+        matches!(k.id.id, 250015 | 250016 | 250017 | 250051)
+            || k.categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("Index"))
+    }) || passives.iter().any(|p| {
+        p.name.eq_ignore_ascii_case("Locked Potential")
+            || p.desc.to_ascii_lowercase().contains("singleton")
+    })
+}
+
+fn is_high_value_singleton_payoff(card: &CombatPage) -> bool {
+    if !is_singleton_payoff_card(card) {
+        return false;
+    }
+    if card.is_only_page() {
+        return true;
+    }
+    let sc = card.script.to_ascii_lowercase();
+    if sc.contains("unlock") || sc.contains("multislash") || sc.contains("highlander") {
+        return true;
+    }
+    let name = card.name.to_ascii_lowercase();
+    name.contains("will of the prescript")
+        || name.contains("multislash")
+        || name.contains("unlock")
+        || name.contains("somber procuration")
+        || name.contains("execute")
+        || name.contains("castigation")
+        || name.contains("decapitation")
+}
+
 fn is_charge_spender_card(card: &CombatPage) -> bool {
     let m = card.effective_mechanics();
     let sc = card.script.to_ascii_lowercase();
     if m.charge_spend >= 3.0
         || matches!(
             sc.as_str(),
-            "warpskill" | "drawcardwarp" | "chargeenergy" | "chargeprotection"
+            "warpskill"
+                | "drawcardwarp"
+                | "drawcardwarponly"
+                | "chargeenergy"
+                | "chargeprotection"
+                | "nicolaicard2"
+                | "maximcard"
+                | "myocard"
+                | "rudolphcard"
+                | "badacard"
+                | "badacardremake"
+                | "power1costcharge"
+                | "power3costcharge"
         )
     {
+        return true;
+    }
+    if matches!(card.id.id, 608004 | 608005 | 608006 | 506001 | 506006) {
         return true;
     }
     let low = card_text_lower(card);
@@ -1004,15 +1400,28 @@ fn is_charge_spender_card(card: &CombatPage) -> bool {
             || low.contains("10 or more"))
 }
 
+fn is_self_immobilize_card(card: &CombatPage) -> bool {
+    let sc = card.script.to_ascii_lowercase();
+    if card.id.id == 506004
+        || matches!(
+            sc.as_str(),
+            "warpovercharge" | "selfstunwithabil" | "ozma_forgotten"
+        )
+    {
+        return true;
+    }
+    let low = card_text_lower(card);
+    low.contains("become immobilized")
+        || low.contains("immobilized next scene")
+        || low.contains("immobilized for this scene")
+}
+
 fn is_charge_generator_card(card: &CombatPage) -> bool {
-    if is_charge_spender_card(card) {
+    if is_charge_spender_card(card) || is_self_immobilize_card(card) {
         return false;
     }
     let sc = card.script.to_ascii_lowercase();
-    if card.effective_mechanics().charge_gain > 0.0
-        || sc.starts_with("warpcharge")
-        || sc == "warpovercharge"
-    {
+    if card.effective_mechanics().charge_gain > 0.0 || sc.starts_with("warpcharge") {
         return true;
     }
     let low = card_text_lower(card);
@@ -1021,12 +1430,145 @@ fn is_charge_generator_card(card: &CombatPage) -> bool {
 
 fn key_page_has_innate_charge(passives: &[&PassiveDef]) -> bool {
     passives.iter().any(|p| {
+        if p.mechanics.charge_gain > 0.0 {
+            return true;
+        }
         let low = p.desc.to_ascii_lowercase();
-        p.mechanics.charge_gain > 0.0
-            || (low.contains("charge")
-                && (low.contains("gain") || low.contains("start"))
-                && !low.contains("spend"))
+        low.contains("charge")
+            && low.contains("gain")
+            && !low.contains("spend")
+            && !low.contains("consume")
+            && !low.contains("overcharge")
+            && !low.contains("lose")
     })
+}
+
+fn key_page_is_thumb_ammo(kp: Option<&KeyPage>, passives: &[&PassiveDef]) -> bool {
+    kp.is_some_and(|k| k.categories.iter().any(|c| c.eq_ignore_ascii_case("Thumb")))
+        || passives.iter().any(|p| is_thumb_ammo_passive(p))
+}
+
+fn key_page_is_ranged_oriented(kp: Option<&KeyPage>, passives: &[&PassiveDef]) -> bool {
+    kp.is_some_and(|k| k.allows_ranged())
+        && (key_page_is_thumb_ammo(kp, passives)
+            || passives
+                .iter()
+                .any(|p| p.desc.to_ascii_lowercase().contains("ranged")))
+}
+
+fn charge_spender_blocked(gens: usize, spenders: usize) -> bool {
+    spenders >= 3 || gens < 2 * (spenders + 1)
+}
+
+/// Checks a finished deck for archetype/resource coherence defects.
+pub fn deck_coherence_issues(
+    db: &GameDatabase,
+    kp: Option<&KeyPage>,
+    passive_ids: &[LorId],
+    deck: &[LorId],
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    let passive_defs: Vec<&PassiveDef> = kp
+        .into_iter()
+        .flat_map(|k| k.passives.iter().map(|p| &p.id))
+        .chain(passive_ids.iter())
+        .filter_map(|id| db.passives.get(id))
+        .collect();
+    let innate_charge = key_page_has_innate_charge(&passive_defs);
+    let has_puffy = key_page_has_puffy_brume(kp, &passive_defs);
+    let is_thumb = key_page_is_thumb_ammo(kp, &passive_defs);
+    let is_reindeer_exempt = kp.is_some_and(|k| k.id.id == 250035);
+
+    let mut charge_gens = usize::from(innate_charge);
+    let mut charge_spenders = 0usize;
+    let mut smoke_spenders = 0usize;
+    let mut ammo_or_ranged = 0usize;
+    let mut has_singleton = false;
+    let mut counts: HashMap<&LorId, usize> = HashMap::new();
+    let mut self_immob = Vec::new();
+
+    for cid in deck {
+        *counts.entry(cid).or_insert(0) += 1;
+        let Some(c) = db.combat_pages.get(cid) else {
+            continue;
+        };
+        if is_charge_generator_card(c) {
+            charge_gens += 1;
+        }
+        if is_charge_spender_card(c) {
+            charge_spenders += 1;
+        }
+        if is_smoke_spender_card(c) {
+            smoke_spenders += 1;
+        }
+        if is_thumb_ammo_card(c) || c.range == CardRange::Far {
+            ammo_or_ranged += 1;
+        }
+        if c.is_singleton_card() {
+            has_singleton = true;
+        }
+        if is_self_immobilize_card(c) && !is_reindeer_exempt {
+            self_immob.push(c.name.as_str());
+        }
+    }
+
+    if charge_spenders > 0 && charge_gens < 2 * charge_spenders {
+        issues.push(format!(
+            "Unbacked Charge: {charge_spenders} spender(s) with only {charge_gens} generator credit(s) (need >= {})",
+            2 * charge_spenders
+        ));
+    }
+    if smoke_spenders > 0 && !has_puffy {
+        issues.push(format!(
+            "Unbacked Smoke: {smoke_spenders} Smoke spender(s) without Puffy Brume"
+        ));
+    }
+    if has_singleton && counts.values().any(|&cnt| cnt > 1) {
+        issues.push("Broken Singleton: duplicate pages present with a Singleton card".to_string());
+    }
+    if is_thumb && ammo_or_ranged == 0 && !deck.is_empty() {
+        issues.push("Thumb/Ammo Key Page drafted 0 Ammunition/Ranged pages".to_string());
+    }
+    if !self_immob.is_empty() {
+        issues.push(format!(
+            "Self-immobilize risk: {}",
+            self_immob.join(", ")
+        ));
+    }
+    issues
+}
+
+/// Returns `(charge_gens, charge_spenders, ammo_or_ranged)` counts for reporting.
+pub fn deck_resource_summary(
+    db: &GameDatabase,
+    kp: Option<&KeyPage>,
+    passive_ids: &[LorId],
+    deck: &[LorId],
+) -> (usize, usize, usize) {
+    let passive_defs: Vec<&PassiveDef> = kp
+        .into_iter()
+        .flat_map(|k| k.passives.iter().map(|p| &p.id))
+        .chain(passive_ids.iter())
+        .filter_map(|id| db.passives.get(id))
+        .collect();
+    let mut gens = usize::from(key_page_has_innate_charge(&passive_defs));
+    let mut spenders = 0usize;
+    let mut ammo_or_ranged = 0usize;
+    for cid in deck {
+        let Some(c) = db.combat_pages.get(cid) else {
+            continue;
+        };
+        if is_charge_generator_card(c) {
+            gens += 1;
+        }
+        if is_charge_spender_card(c) {
+            spenders += 1;
+        }
+        if is_thumb_ammo_card(c) || c.range == CardRange::Far {
+            ammo_or_ranged += 1;
+        }
+    }
+    (gens, spenders, ammo_or_ranged)
 }
 
 fn is_smoke_spender_card(card: &CombatPage) -> bool {
@@ -1080,6 +1622,35 @@ fn key_page_has_innate_smoke(kp: Option<&KeyPage>, passives: &[&PassiveDef]) -> 
         p.mechanics.smoke_gain > 0.0
             || (low.contains("smoke")
                 && (low.contains("gain") || low.contains("inflict") || low.contains("apply")))
+    })
+}
+
+fn key_page_has_puffy_brume(kp: Option<&KeyPage>, passives: &[&PassiveDef]) -> bool {
+    kp.is_some_and(|k| {
+        k.categories
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("Smoke1") || c.eq_ignore_ascii_case("Smoke2"))
+    }) || passives.iter().any(|p| {
+        let low = p.desc.to_ascii_lowercase();
+        p.name.eq_ignore_ascii_case("Puffy Brume")
+            || low.contains("puffy brume")
+            || (low.contains("smoke")
+                && (low.contains("deal more damage")
+                    || low.contains("increases damage dealt")
+                    || low.contains("instead of taking")))
+    })
+}
+
+fn key_page_is_charge_archetype(kp: Option<&KeyPage>, passives: &[&PassiveDef]) -> bool {
+    kp.is_some_and(|k| {
+        k.categories
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("RCorp") || c.eq_ignore_ascii_case("WCorp"))
+    }) || passives.iter().any(|p| {
+        let low = p.desc.to_ascii_lowercase();
+        p.mechanics.charge_gain > 0.0
+            || p.mechanics.charge_spend > 0.0
+            || low.contains("charge")
     })
 }
 
@@ -1142,26 +1713,63 @@ fn score_key_page(
     let mut s = eff_hp * 0.45
         + (kp.bp as f32) * 0.65
         + (kp.speed_dice as f32) * 45.0
-        + ((kp.speed_min + kp.speed_max) as f32) * 1.5
-        + (kp.passive_cost as f32) * 2.5;
+        + ((kp.speed_min + kp.speed_max) as f32) * 1.5;
     if max_missing_hp_pct > 0.0 && target.long_fight {
         s -= 6.0 * (max_missing_hp_pct / 0.25);
     }
 
-    // Resistances against target enemy's damage profile
-    let res_penalty = |r: ResistLevel, w: f32| r.multiplier() * w * 18.0;
-    s -= res_penalty(kp.resists.slash_hp, target.enemy_attack_pref[0]);
-    s -= res_penalty(kp.resists.pierce_hp, target.enemy_attack_pref[1]);
-    s -= res_penalty(kp.resists.blunt_hp, target.enemy_attack_pref[2]);
+    // HP & Stagger resistances against target enemy's damage profile (weights dominant types strongly)
+    let res_score = |r: ResistLevel, w: f32, weight: f32| {
+        let mult = r.multiplier();
+        let dominant_bonus = if w >= 0.45 && mult <= 0.5 {
+            16.0 * w
+        } else if w >= 0.45 && mult >= 1.5 {
+            -14.0 * w
+        } else {
+            0.0
+        };
+        dominant_bonus - mult * w * weight
+    };
+    s += res_score(kp.resists.slash_hp, target.enemy_attack_pref[0], 20.0);
+    s += res_score(kp.resists.pierce_hp, target.enemy_attack_pref[1], 20.0);
+    s += res_score(kp.resists.blunt_hp, target.enemy_attack_pref[2], 20.0);
+    s += res_score(kp.resists.slash_bp, target.enemy_attack_pref[0], 12.0);
+    s += res_score(kp.resists.pierce_bp, target.enemy_attack_pref[1], 12.0);
+    s += res_score(kp.resists.blunt_bp, target.enemy_attack_pref[2], 12.0);
 
     let kp_ranged = kp.allows_ranged();
     let kp_melee = kp.allows_melee();
+    if target.enemy_copies_player_deck
+        && (!kp_melee || kp.categories.iter().any(|c| c.eq_ignore_ascii_case("Thumb")))
+    {
+        // Avoid giving copy-deck enemies (e.g. Price of Silence Remnants) ranged Key Pages or Thumb ammo filler.
+        s -= 140.0;
+    }
+    if target.enemy_copies_player_deck {
+        if kp.passives.iter().any(|p| p.id.id == 10008) {
+            // Speed III is decisive on copy-deck attrition fights where extra actions drive kills per round.
+            s += 25.0;
+        }
+        if matches!(kp.id.id, 250023 | 250015) {
+            s += 20.0;
+        }
+    }
+    if kp.passives.iter().any(|p| p.id.id == 10008) {
+        s += 20.0; // Speed III grants extra action economy at Emotion 0/2.
+    } else if kp.passives.iter().any(|p| p.id.id == 10007) {
+        s += 10.0;
+    }
     let kp_has_discard = key_page_is_discard_dependent(db, kp) && discard_cards_available >= 2;
+    let target_dmg_mults = [target.slash_mult, target.pierce_mult, target.blunt_mult];
+    let mut slash_spec = 0.0f32;
+    let mut pierce_spec = 0.0f32;
+    let mut blunt_spec = 0.0f32;
     for p in &kp.passives {
         if let Some(pd) = db.passives.get(&p.id) {
             s += score_passive(
                 pd,
                 bias,
+                target_dmg_mults,
                 mode,
                 target.total_enemies,
                 target.long_fight,
@@ -1169,7 +1777,31 @@ fn score_key_page(
                 kp_melee,
                 kp_has_discard,
             );
+            let low = pd.desc.to_ascii_lowercase();
+            slash_spec += pd.mechanics.slash_power;
+            pierce_spec += pd.mechanics.pierce_power;
+            blunt_spec += pd.mechanics.blunt_power;
+            if pd.mechanics.power_bonus > 0.0 && !low.contains("damage") {
+                if low.contains("slash") {
+                    slash_spec += pd.mechanics.power_bonus;
+                }
+                if low.contains("pierce") {
+                    pierce_spec += pd.mechanics.power_bonus;
+                }
+                if low.contains("blunt") {
+                    blunt_spec += pd.mechanics.power_bonus;
+                }
+            }
         }
+    }
+    if slash_spec > 0.0 && target.slash_mult < 0.9 {
+        s -= slash_spec * (0.9 - target.slash_mult) * 34.0;
+    }
+    if pierce_spec > 0.0 && target.pierce_mult < 0.9 {
+        s -= pierce_spec * (0.9 - target.pierce_mult) * 34.0;
+    }
+    if blunt_spec > 0.0 && target.blunt_mult < 0.9 {
+        s -= blunt_spec * (0.9 - target.blunt_mult) * 34.0;
     }
     if key_page_is_discard_dependent(db, kp) {
         if mode == Playstyle::SmartAuto {
@@ -1185,10 +1817,57 @@ fn score_key_page(
     s
 }
 
+fn passive_is_power(pd: &PassiveDef) -> bool {
+    let low = pd.desc.to_ascii_lowercase();
+    if pd.id.id == 230021
+        || low.contains("start of the act")
+        || low.contains("at the start of act")
+        || (low.contains("lose") && low.contains("power"))
+    {
+        return false;
+    }
+    let m = &pd.mechanics;
+    if m.slash_power > 0.0
+        || m.pierce_power > 0.0
+        || m.blunt_power > 0.0
+        || m.strength_gain > 0.0
+        || matches!(
+            pd.id.id,
+            250001 | 250024 | 240408 | 240006 | 230124 | 240308 | 230016
+        )
+    {
+        return true;
+    }
+    let mentions_power_kw = low.contains("power +")
+        || low.contains("+1 power")
+        || low.contains("+2 power")
+        || low.contains("+3 power")
+        || low.contains("dice power")
+        || low.contains("gain power")
+        || low.contains("gain 1 power")
+        || low.contains("gain 2 power")
+        || low.contains("gain 1 strength")
+        || low.contains("gain 2 strength");
+    mentions_power_kw
+        || (m.power_bonus > 0.0
+            && (low.contains("power") || low.contains("strength")))
+}
+
+fn passive_is_pure_sustain(pd: &PassiveDef) -> bool {
+    if passive_is_power(pd) || pd.mechanics.defense_power > 0.0 {
+        return false;
+    }
+    let low = pd.desc.to_ascii_lowercase();
+    pd.mechanics.hp_heal > 0.0
+        || pd.mechanics.bp_heal > 0.0
+        || (low.contains("recover") && (low.contains("hp") || low.contains("stagger")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_passive(
     pd: &PassiveDef,
     bias: &FloorBias,
+    target_dmg_mults: [f32; 3],
     mode: Playstyle,
     total_enemies: usize,
     long_fight: bool,
@@ -1221,29 +1900,39 @@ fn score_passive(
     if passive_starts_missing_hp_pct(pd) > 0.0 {
         return 0.0;
     }
-    let mentions_real_power = (low.contains("power +")
+    let mentions_real_power = low.contains("power +")
         || low.contains("+1 power")
         || low.contains("+2 power")
         || low.contains("+3 power")
         || low.contains("dice power")
         || low.contains("gain power")
         || low.contains("gain 1 power")
-        || low.contains("gain 2 power"))
-        && !low.contains("damage");
+        || low.contains("gain 2 power");
     let rng_chance = low.contains('%') || low.contains("chance");
+
+    let dmg_fit = |mult: f32, bias_w: f32| -> f32 {
+        if mult < 0.9 {
+            mult * 0.30
+        } else {
+            mult * bias_w
+        }
+    };
+    let slash_fit = dmg_fit(target_dmg_mults[0], bias.slash_w);
+    let pierce_fit = dmg_fit(target_dmg_mults[1], bias.pierce_w);
+    let blunt_fit = dmg_fit(target_dmg_mults[2], bias.blunt_w);
 
     let mut power_score = if m.power_bonus > 0.0 {
         if mentions_real_power {
             if low.contains("defensive") || low.contains("guard") || low.contains("evade") {
-                m.power_bonus * 10.5 * bias.block_w
+                m.power_bonus * 14.0 * bias.block_w
             } else if low.contains("slash") {
-                m.power_bonus * 11.5 * bias.slash_w
+                m.power_bonus * 18.0 * slash_fit
             } else if low.contains("pierce") {
-                m.power_bonus * 11.5 * bias.pierce_w
+                m.power_bonus * 18.0 * pierce_fit
             } else if low.contains("blunt") {
-                m.power_bonus * 11.5 * bias.blunt_w
+                m.power_bonus * 18.0 * blunt_fit
             } else {
-                m.power_bonus * 14.0
+                m.power_bonus * 22.0
             }
         } else {
             // ApplyDiceStatBonus without "Power" text = +1 damage / +max roll filler (e.g., Grade 9 Fixer / Yun's Hunch)
@@ -1264,11 +1953,14 @@ fn score_passive(
             || m.bp_heal > 0.0
             || (low.contains("recover") && (low.contains("hp") || low.contains("stagger"))));
     let sustain_w = if on_hit_sustain {
-        if long_fight { 5.5 } else { 2.8 }
+        if long_fight { 6.8 } else { 2.4 }
+    } else if pd.id.id == 250003 || low.contains("emotion level") {
+        // Firm as a Great Mountain only heals on Emotion Level up (at most 5x/fight), unlike per-hit Haulers.
+        0.40
     } else if long_fight {
-        2.0
+        1.8
     } else {
-        1.4
+        1.2
     };
     let eff_hp_heal = if on_hit_sustain && m.hp_heal == 0.0 && low.contains("hp") {
         2.0
@@ -1281,18 +1973,30 @@ fn score_passive(
         m.bp_heal
     };
 
+    let act_start_only = pd.id.id == 230021
+        || low.contains("start of the act")
+        || low.contains("at the start of act");
+    let econ_mult = if act_start_only { 0.40 } else { 1.0 };
+
     let speed_bonus = if m.extra_speed_die { 25.0 } else { 0.0 };
-    let mut s = power_score
-        + m.slash_power * 10.5 * bias.slash_w
-        + m.pierce_power * 10.5 * bias.pierce_w
-        + m.blunt_power * 10.5 * bias.blunt_w
-        + m.defense_power * 8.5 * bias.block_w
-        + m.strength_gain * 8.5
-        + m.endurance_gain * 7.5
+    let mut off_power_total = power_score
+        + m.slash_power * 18.0 * slash_fit
+        + m.pierce_power * 18.0 * pierce_fit
+        + m.blunt_power * 18.0 * blunt_fit
+        + m.strength_gain * 18.0 * econ_mult;
+    if pd.id.id == 250001 && off_power_total < 26.0 {
+        off_power_total = 26.0; // Fervor: reliable clash Strength scaling
+    } else if pd.id.id == 250024 && off_power_total < 42.0 {
+        off_power_total = 42.0; // Myo's Prowess: up to +5 Power on speed diff
+    }
+
+    let mut s = off_power_total
+        + m.defense_power * 13.0 * bias.block_w
+        + m.endurance_gain * 12.0 * econ_mult
         + m.haste_gain * 5.0
-        + m.light_gain * 10.0
-        + m.draw_cards * 9.0
-        + eff_hp_heal * sustain_w
+        + m.light_gain * 10.0 * econ_mult
+        + m.draw_cards * 9.0 * econ_mult
+        + eff_hp_heal * (if long_fight { sustain_w * 1.12 } else { sustain_w })
         + eff_bp_heal * sustain_w
         + m.bleed_inflict * 2.2 * bias.bleed_w
         + m.burn_inflict * 2.2 * bias.burn_w
@@ -1364,6 +2068,10 @@ fn score_passive(
     if no_pages_used {
         s *= if mode == Playstyle::SmartAuto { 0.10 } else { 0.35 };
     }
+    // Solo-only passives (e.g. Lone Fixer) are dead on healthy multi-librarian teams.
+    if pd.id.id == 230008 || low.contains("no other allies") {
+        s *= 0.15;
+    }
     s
 }
 
@@ -1373,6 +2081,8 @@ struct DonorPassiveEntry {
     cost: i32,
     inner_type: i32,
     val: f32,
+    is_sustain: bool,
+    is_power: bool,
 }
 
 #[derive(Clone)]
@@ -1380,6 +2090,8 @@ struct DonorSubset {
     indices: Vec<usize>,
     cost: i32,
     val: f32,
+    sustain_cnt: usize,
+    has_power: bool,
 }
 
 #[derive(Clone)]
@@ -1397,6 +2109,10 @@ fn search_passive_subsets(
     donors_used: usize,
     passives_used: usize,
     rem_cost: i32,
+    sustain_used: usize,
+    power_used: bool,
+    max_sustain: usize,
+    first_power_bonus: f32,
     cur_score: f32,
     used_ids: &mut HashSet<LorId>,
     used_inner: &mut HashSet<i32>,
@@ -1412,7 +2128,8 @@ fn search_passive_subsets(
     if idx >= groups.len() || donors_used >= 4 || passives_used >= 9 || rem_cost <= 0 {
         return;
     }
-    if cur_score + suffix_best[idx] <= *best_score {
+    let power_slack = if !power_used { first_power_bonus } else { 0.0 };
+    if cur_score + suffix_best[idx] + power_slack <= *best_score {
         return;
     }
 
@@ -1421,7 +2138,15 @@ fn search_passive_subsets(
         if sub.cost > rem_cost || passives_used + sub.indices.len() > 9 {
             continue;
         }
-        let sub_score = sub.val + 0.15 * (sub.cost as f32);
+        if max_sustain > 0 && sustain_used + sub.sustain_cnt > max_sustain {
+            continue;
+        }
+        let bonus = if !power_used && sub.has_power {
+            first_power_bonus
+        } else {
+            0.0
+        };
+        let sub_score = sub.val + 0.15 * (sub.cost as f32) + bonus;
         let mut ok = true;
         for &pi in &sub.indices {
             let p = &g.passives[pi];
@@ -1447,6 +2172,10 @@ fn search_passive_subsets(
             donors_used + 1,
             passives_used + sub.indices.len(),
             rem_cost - sub.cost,
+            sustain_used + sub.sustain_cnt,
+            power_used || sub.has_power,
+            max_sustain,
+            first_power_bonus,
             cur_score + sub_score,
             used_ids,
             used_inner,
@@ -1472,6 +2201,10 @@ fn search_passive_subsets(
         donors_used,
         passives_used,
         rem_cost,
+        sustain_used,
+        power_used,
+        max_sustain,
+        first_power_bonus,
         cur_score,
         used_ids,
         used_inner,
@@ -1490,16 +2223,37 @@ fn pick_best_passives(
     owned_books: &[OwnedBookInstance],
     locked_instances: &mut HashSet<i32>,
     bias: &FloorBias,
+    target_dmg_mults: [f32; 3],
     mode: Playstyle,
     total_enemies: usize,
     long_fight: bool,
     kp_has_discard: bool,
+    allow_dual_sustain: bool,
 ) -> (Vec<i32>, Vec<LorId>, Vec<(LorId, i32)>) {
-    let chapter_cap = max_passive_attribution_cost(chapter);
-    let effective_cap = kp.passive_cost.min(chapter_cap);
+    let effective_cap = max_passive_attribution_cost(chapter);
     if effective_cap <= 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+
+    let kp_has_innate_power = kp
+        .passives
+        .iter()
+        .filter_map(|p| db.passives.get(&p.id))
+        .any(passive_is_power);
+    let max_sustain = if effective_cap >= 8 {
+        if allow_dual_sustain && effective_cap >= 10 {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let first_power_bonus = if effective_cap >= 8 {
+        if kp_has_innate_power { 6.0 } else { 12.0 }
+    } else {
+        0.0
+    };
 
     let mut used_inner: HashSet<i32> = kp
         .passives
@@ -1538,9 +2292,10 @@ fn pick_best_passives(
                 && pd.cost <= effective_cap
                 && (pd.inner_type <= 0 || !used_inner.contains(&pd.inner_type))
             {
-                let val = score_passive(
+                let mut val = score_passive(
                     pd,
                     bias,
+                    target_dmg_mults,
                     mode,
                     total_enemies,
                     long_fight,
@@ -1548,12 +2303,19 @@ fn pick_best_passives(
                     kp_melee,
                     kp_has_discard,
                 );
+                let is_sustain = passive_is_pure_sustain(pd);
+                if allow_dual_sustain && is_sustain {
+                    // Remnants copy decks without Key Page passives, so Hauler sustain dominates attrition fights.
+                    val += 10.0;
+                }
                 if val > 1.5 {
                     p_list.push(DonorPassiveEntry {
                         id: pd.id.clone(),
                         cost: pd.cost,
                         inner_type: pd.inner_type,
                         val,
+                        is_sustain,
+                        is_power: passive_is_power(pd),
                     });
                 }
             }
@@ -1564,10 +2326,12 @@ fn pick_best_passives(
         p_list.sort_by(|a, b| b.val.total_cmp(&a.val));
         p_list.truncate(5);
         let n = p_list.len();
-        let mut best_by_cost: HashMap<i32, DonorSubset> = HashMap::new();
+        let mut best_by_key: HashMap<(i32, usize, bool), DonorSubset> = HashMap::new();
         for mask in 1usize..(1usize << n) {
             let mut cost = 0i32;
             let mut val = 0.0f32;
+            let mut sustain_cnt = 0usize;
+            let mut has_power = false;
             let mut indices = Vec::new();
             let mut local_ids = HashSet::new();
             let mut local_inner = HashSet::new();
@@ -1587,19 +2351,35 @@ fn pick_best_passives(
                     valid = false;
                     break;
                 }
+                if item.is_sustain {
+                    sustain_cnt += 1;
+                    if max_sustain > 0 && sustain_cnt > max_sustain {
+                        valid = false;
+                        break;
+                    }
+                }
+                has_power |= item.is_power;
                 val += item.val;
                 indices.push(i);
             }
             if valid && !indices.is_empty() {
-                let replace = best_by_cost
-                    .get(&cost)
-                    .is_none_or(|prev| val > prev.val);
+                let key = (cost, sustain_cnt.min(max_sustain.max(1)), has_power);
+                let replace = best_by_key.get(&key).is_none_or(|prev| val > prev.val);
                 if replace {
-                    best_by_cost.insert(cost, DonorSubset { indices, cost, val });
+                    best_by_key.insert(
+                        key,
+                        DonorSubset {
+                            indices,
+                            cost,
+                            val,
+                            sustain_cnt,
+                            has_power,
+                        },
+                    );
                 }
             }
         }
-        let mut subsets: Vec<DonorSubset> = best_by_cost.into_values().collect();
+        let mut subsets: Vec<DonorSubset> = best_by_key.into_values().collect();
         if subsets.is_empty() {
             continue;
         }
@@ -1619,7 +2399,7 @@ fn pick_best_passives(
     }
 
     groups.sort_by(|a, b| b.max_val.total_cmp(&a.max_val));
-    groups.truncate(22);
+    groups.truncate(30);
 
     let mut suffix_best = vec![0.0f32; groups.len() + 1];
     for i in (0..groups.len()).rev() {
@@ -1635,6 +2415,10 @@ fn pick_best_passives(
         0,
         0,
         effective_cap,
+        0,
+        false,
+        max_sustain,
+        first_power_bonus,
         0.0,
         &mut used_passive_ids,
         &mut used_inner,
@@ -1675,21 +2459,33 @@ fn score_combat_page(
     let mut atk_count = 0usize;
     let mut standby_count = 0usize;
     let mut swingy_low_floor = 0.0f32;
+    let atk_type_mult = |enemy_mult: f32, bias_w: f32| -> f32 {
+        if enemy_mult < 0.9 {
+            // Enemy resists this damage type: floor bias must not mask the penalty.
+            enemy_mult * 0.75
+        } else {
+            enemy_mult * bias_w
+        }
+    };
     for d in &card.dice {
         let avg = d.avg();
         let mult = match d.btype {
             BehaviourType::Atk => {
                 atk_count += 1;
                 match d.detail {
-                    BehaviourDetail::Slash => target.slash_mult * bias.slash_w,
-                    BehaviourDetail::Penetrate => target.pierce_mult * bias.pierce_w,
-                    BehaviourDetail::Hit => target.blunt_mult * bias.blunt_w,
+                    BehaviourDetail::Slash => atk_type_mult(target.slash_mult, bias.slash_w),
+                    BehaviourDetail::Penetrate => atk_type_mult(target.pierce_mult, bias.pierce_w),
+                    BehaviourDetail::Hit => atk_type_mult(target.blunt_mult, bias.blunt_w),
                     _ => 1.0,
                 }
             }
             BehaviourType::Def => match d.detail {
                 BehaviourDetail::Guard => {
-                    bias.block_w * if target.prefer_block_over_evade { 1.15 } else { 0.72 }
+                    if target.enemy_copies_player_deck {
+                        bias.block_w * 0.25
+                    } else {
+                        bias.block_w * if target.prefer_block_over_evade { 1.15 } else { 0.72 }
+                    }
                 }
                 BehaviourDetail::Evasion => {
                     bias.evade_w * if target.prefer_block_over_evade { 0.45 } else { 0.65 }
@@ -1699,9 +2495,9 @@ fn score_combat_page(
             BehaviourType::Standby => {
                 standby_count += 1;
                 match d.detail {
-                    BehaviourDetail::Slash => target.slash_mult * bias.slash_w * 1.15,
-                    BehaviourDetail::Penetrate => target.pierce_mult * bias.pierce_w * 1.15,
-                    BehaviourDetail::Hit => target.blunt_mult * bias.blunt_w * 1.15,
+                    BehaviourDetail::Slash => atk_type_mult(target.slash_mult, bias.slash_w) * 1.15,
+                    BehaviourDetail::Penetrate => atk_type_mult(target.pierce_mult, bias.pierce_w) * 1.15,
+                    BehaviourDetail::Hit => atk_type_mult(target.blunt_mult, bias.blunt_w) * 1.15,
                     BehaviourDetail::Guard => bias.block_w * 0.95,
                     BehaviourDetail::Evasion => bias.evade_w * 0.95,
                     _ => 1.0,
@@ -1750,8 +2546,8 @@ fn score_combat_page(
         0 if standby_count > 0 => 0.0,
         0 => -2.5,
         1 => 0.0,
-        2 => 2.2,
-        _ => 3.5,
+        2 => 3.5,
+        _ => 5.5,
     };
     let sustain_mult = if target.long_fight { 1.35 } else { 1.0 };
     let heal_w = if target.long_fight { 1.4 } else { 0.35 };
@@ -1765,7 +2561,21 @@ fn score_combat_page(
     } else {
         1.0
     };
-    let econ_val = m.light_gain * 3.0 * sustain_mult
+    let has_puffy = key_page_has_puffy_brume(kp, deck_passives);
+    let is_charge_kp = key_page_is_charge_archetype(kp, deck_passives);
+    let thumb_kp = key_page_is_thumb_ammo(kp, deck_passives);
+    let ranged_kp = key_page_is_ranged_oriented(kp, deck_passives);
+    let is_all_light = is_all_light_cost_card(card);
+    let eff_light_gain = if is_all_light { 0.0 } else { m.light_gain };
+    let smoke_econ_val = if has_puffy {
+        m.smoke_gain * 1.3 * bias.smoke_w
+    } else {
+        0.0
+    };
+    let charge_econ_val = m.charge_gain.min(4.0)
+        * if is_charge_kp { 0.85 } else { 0.25 }
+        * bias.charge_w;
+    let econ_val = eff_light_gain * 3.0 * sustain_mult
         + m.draw_cards * 2.8 * sustain_mult
         + (m.hp_heal + m.bp_heal) * heal_w
         + m.power_bonus * 4.5
@@ -1774,13 +2584,18 @@ fn score_combat_page(
         + m.haste_gain * 2.0
         + m.bleed_inflict * 1.2 * bias.bleed_w * bleed_boss_mult
         + m.burn_inflict * 1.3 * bias.burn_w * burn_boss_mult
-        + m.smoke_gain * 1.1 * bias.smoke_w
-        + m.charge_gain * 0.9 * bias.charge_w
+        + smoke_econ_val
+        + charge_econ_val
         + m.fragile_inflict * 2.2
         + m.paralysis_inflict * 2.0
         + if m.reuse_dice { 4.5 } else { 0.0 };
 
-    let cost_penalty = (card.cost as f32) * 1.15;
+    let cost_penalty = (card.cost as f32) * 1.15
+        + if card.cost >= 3 {
+            ((card.cost - 2) as f32) * 2.2
+        } else {
+            0.0
+        };
     let first_active = card.dice.iter().find(|d| d.btype != BehaviourType::Standby);
     let first_die_avg = first_active.map(|d| d.avg()).unwrap_or(0.0);
     let dice_sum: f32 = card
@@ -1826,6 +2641,29 @@ fn score_combat_page(
             matchup_adj -= 1.5;
         }
     }
+    if target.enemy_has_counter_dice || target.enemy_avg_top_die >= 8.5 {
+        if first_die_avg >= 7.5 {
+            matchup_adj += 3.5;
+        }
+        if best_atk_die >= 8.5 {
+            matchup_adj += 2.5;
+        }
+        if card
+            .dice
+            .iter()
+            .any(|d| d.detail == BehaviourDetail::Guard && d.avg() >= 6.0)
+        {
+            matchup_adj += 2.0;
+        }
+        if card.cost <= 1
+            && m.light_gain == 0.0
+            && m.draw_cards == 0.0
+            && first_die_avg < 5.0
+            && best_atk_die < 5.5
+        {
+            matchup_adj -= 4.0;
+        }
+    }
 
     let mut total = dice_val * 1.35
         + best_atk_die * 1.25
@@ -1836,11 +2674,29 @@ fn score_combat_page(
         + matchup_adj
         - cost_penalty;
 
+    let card_avg_die = {
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for d in &card.dice {
+            if d.detail != BehaviourDetail::None {
+                sum += d.avg();
+                cnt += 1;
+            }
+        }
+        if cnt == 0 { 0.0 } else { sum / cnt as f32 }
+    };
+    if card.cost <= 1 && !is_singleton_payoff_card(card) && card_avg_die < 5.0 && best_atk_die < 6.0 {
+        total -= 3.5;
+    }
+
     match mode {
         Playstyle::SmartAuto => {
             // Smart Auto-Battle plays clash/EV cards cleanly, including Singleton; keep gentle
             // guardrails only for fragile conditional/exhaust traps and ultra-swingy 1-min dice.
             total -= swingy_low_floor * 0.67;
+            if is_all_light {
+                total -= 30.0;
+            }
             if m.auto_p_unfriendly {
                 total -= 4.0;
             }
@@ -1856,16 +2712,27 @@ fn score_combat_page(
                 }
             }
             if is_regular_discard_card(card) {
-                total += if has_discard_passive { 4.5 } else { -1.5 };
-            } else if is_thumb_ammo_card(card)
-                && kp.is_some_and(|k| k.categories.iter().any(|c| c.eq_ignore_ascii_case("Thumb")))
-            {
+                total += if has_discard_passive { 4.5 } else { -10.0 };
+            } else if is_thumb_ammo_card(card) && thumb_kp {
+                total += 7.0;
+            }
+            if card.range == CardRange::Far && ranged_kp {
+                total += 3.0;
+            }
+            if !has_puffy {
+                if is_smoke_spender_card(card) {
+                    total -= 18.0;
+                } else if is_smoke_generator_card(card) {
+                    total -= 12.0;
+                }
+            }
+            if is_charge_kp && is_charge_generator_card(card) && !is_self_immobilize_card(card) {
                 total += 2.0;
             }
             if m.singleton_check {
                 total += 3.0;
             }
-            if card.cost <= 1 && (m.light_gain > 0.0 || m.draw_cards > 0.0) {
+            if !is_all_light && card.cost <= 1 && (eff_light_gain > 0.0 || m.draw_cards > 0.0) {
                 total += 1.5;
             }
             if card.dice.iter().all(|d| d.min >= 3) {
@@ -1874,19 +2741,56 @@ fn score_combat_page(
             if card.script.eq_ignore_ascii_case("gyeongmiRemake") || card.id.id == 303002 {
                 total -= 12.0;
             }
+            if is_self_immobilize_card(card) {
+                total -= if kp.is_some_and(|k| k.id.id == 250035) {
+                    6.0
+                } else {
+                    32.0
+                };
+            }
         }
         Playstyle::Manual => {
+            if is_all_light {
+                total -= 16.0;
+            }
             if m.singleton_check {
                 total += 5.0;
             }
-            if is_regular_discard_card(card)
-                || (is_thumb_ammo_card(card)
-                    && kp.is_some_and(|k| k.categories.iter().any(|c| c.eq_ignore_ascii_case("Thumb"))))
-            {
+            if is_regular_discard_card(card) {
                 total += 2.0;
+            } else if is_thumb_ammo_card(card) && thumb_kp {
+                total += 5.0;
+            }
+            if card.range == CardRange::Far && ranged_kp {
+                total += 3.0;
             }
             if card.script.eq_ignore_ascii_case("gyeongmiRemake") || card.id.id == 303002 {
                 total -= 4.0;
+            }
+            if is_self_immobilize_card(card) && !kp.is_some_and(|k| k.id.id == 250035) {
+                total -= 18.0;
+            }
+        }
+    }
+
+    // Avoid handing copy-deck enemies (e.g. Price of Silence Remnants) heavy turtle cards or ranged nukes.
+    if target.enemy_copies_player_deck {
+        let guard_cnt = card
+            .dice
+            .iter()
+            .filter(|d| d.btype == BehaviourType::Def && d.detail == BehaviourDetail::Guard)
+            .count();
+        if guard_cnt >= 2 {
+            total -= 12.0;
+        }
+        if card.range == CardRange::Far {
+            total -= 28.0;
+        }
+        // Favor higher-DPS melee pages powered by librarian passives (Remnants copy cards without passives).
+        if card.cost == 0 && card.effective_mechanics().draw_cards <= 0.0 {
+            let avg = card.dice.iter().filter(|d| d.btype == BehaviourType::Atk).map(|d| d.avg()).sum::<f32>();
+            if avg < 6.0 {
+                total -= 6.0;
             }
         }
     }
@@ -1913,7 +2817,7 @@ fn build_optimal_deck(
         .filter_map(|id| db.passives.get(id))
         .collect();
 
-    let mut eligible: Vec<(&CombatPage, f32)> = db
+    let base_eligible: Vec<(&CombatPage, f32)> = db
         .combat_pages
         .values()
         .filter(|c| {
@@ -1952,18 +2856,179 @@ fn build_optimal_deck(
         .map(|c| (c, score_combat_page(c, target, bias, mode, &passive_defs, kp)))
         .collect();
 
+    let avail_singleton_payoffs = base_eligible
+        .iter()
+        .filter(|(c, _)| is_singleton_payoff_card(c))
+        .count();
+
+    if max_chapter >= 5 && avail_singleton_payoffs >= 2 && base_eligible.len() >= 9 {
+        let mut avail_non = available_cards.clone();
+        let deck_non = build_deck_candidate(
+            db,
+            kp,
+            &passive_defs,
+            &base_eligible,
+            &mut avail_non,
+            target,
+            mode,
+            max_chapter,
+            theorycraft_all,
+            false,
+        );
+        let mut avail_sing = available_cards.clone();
+        let deck_sing = build_deck_candidate(
+            db,
+            kp,
+            &passive_defs,
+            &base_eligible,
+            &mut avail_sing,
+            target,
+            mode,
+            max_chapter,
+            theorycraft_all,
+            true,
+        );
+        let score_non = score_finished_deck(db, kp, &passive_defs, &base_eligible, &deck_non, false);
+        let score_sing = score_finished_deck(db, kp, &passive_defs, &base_eligible, &deck_sing, true);
+        if score_sing > score_non {
+            *available_cards = avail_sing;
+            return deck_sing;
+        }
+        *available_cards = avail_non;
+        return deck_non;
+    }
+
+    let top_singleton_payoffs = {
+        let mut sorted = base_eligible.clone();
+        sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
+        sorted
+            .iter()
+            .take(18)
+            .filter(|(c, _)| is_singleton_payoff_card(c))
+            .count()
+    };
+    let use_singleton = top_singleton_payoffs >= 2 && base_eligible.len() >= 9;
+    build_deck_candidate(
+        db,
+        kp,
+        &passive_defs,
+        &base_eligible,
+        available_cards,
+        target,
+        mode,
+        max_chapter,
+        theorycraft_all,
+        use_singleton,
+    )
+}
+
+fn score_finished_deck(
+    db: &GameDatabase,
+    kp: Option<&KeyPage>,
+    passive_defs: &[&PassiveDef],
+    base_eligible: &[(&CombatPage, f32)],
+    deck: &[LorId],
+    is_singleton_candidate: bool,
+) -> f32 {
+    if deck.is_empty() {
+        return f32::NEG_INFINITY;
+    }
+    let score_by_id: HashMap<&LorId, f32> = base_eligible.iter().map(|(c, s)| (&c.id, *s)).collect();
+    let mut counts: HashMap<&LorId, usize> = HashMap::new();
+    let mut total = 0.0f32;
+    let mut die_sum = 0.0f32;
+    let mut die_cnt = 0usize;
+    let mut draw_cards = 0usize;
+    let mut light_cards = 0usize;
+    let mut charge_gen_cards = 0usize;
+    let mut charge_spenders = 0usize;
+    let mut singleton_payoffs = 0usize;
+    let mut high_singleton_payoffs = 0usize;
+
+    for cid in deck {
+        *counts.entry(cid).or_insert(0) += 1;
+        total += score_by_id.get(cid).copied().unwrap_or(0.0);
+        if let Some(c) = db.combat_pages.get(cid) {
+            let m = c.effective_mechanics();
+            if m.draw_cards > 0.0 || (is_singleton_candidate && c.script.to_ascii_lowercase().contains("unlock")) {
+                draw_cards += 1;
+            }
+            if !is_all_light_cost_card(c)
+                && (m.light_gain > 0.0 || (is_singleton_candidate && c.script.to_ascii_lowercase().contains("unlock")))
+            {
+                light_cards += 1;
+            }
+            if is_charge_generator_card(c) {
+                charge_gen_cards += 1;
+            }
+            if is_charge_spender_card(c) {
+                charge_spenders += 1;
+            }
+            if is_singleton_payoff_card(c) {
+                singleton_payoffs += 1;
+                if is_high_value_singleton_payoff(c) {
+                    high_singleton_payoffs += 1;
+                }
+            }
+            for d in &c.dice {
+                if d.detail != BehaviourDetail::None {
+                    die_sum += d.avg();
+                    die_cnt += 1;
+                }
+            }
+        }
+    }
+
+    let valid_singleton = is_singleton_candidate && counts.values().all(|&c| c <= 1);
+    if is_singleton_candidate && !valid_singleton && singleton_payoffs > 0 {
+        total -= 40.0;
+    }
+    if valid_singleton && singleton_payoffs >= 2 {
+        total += (singleton_payoffs as f32) * 8.0 + (high_singleton_payoffs as f32) * 4.0;
+        if is_index_singleton_kp(kp, passive_defs) {
+            total += 12.0;
+        } else if singleton_payoffs >= 3 && high_singleton_payoffs >= 1 {
+            total += 6.0;
+        }
+    }
+
+    let avg_die = if die_cnt == 0 { 0.0 } else { die_sum / die_cnt as f32 };
+    total += (avg_die - 5.5) * 14.0;
+    total += (draw_cards.min(3) as f32) * 5.0;
+    total += (light_cards.min(3) as f32) * 5.0;
+    if charge_spenders == 0 && charge_gen_cards > 3 {
+        total -= ((charge_gen_cards - 3) as f32) * 6.0;
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_deck_candidate(
+    db: &GameDatabase,
+    kp: Option<&KeyPage>,
+    passive_defs: &[&PassiveDef],
+    base_eligible: &[(&CombatPage, f32)],
+    available_cards: &mut HashMap<LorId, usize>,
+    target: &TargetProfile,
+    mode: Playstyle,
+    max_chapter: i32,
+    theorycraft_all: bool,
+    use_singleton: bool,
+) -> Vec<LorId> {
+    let mut eligible: Vec<(&CombatPage, f32)> = base_eligible
+        .iter()
+        .map(|&(c, mut s)| {
+            if use_singleton && is_singleton_payoff_card(c) {
+                s += 8.0;
+                if is_high_value_singleton_payoff(c) {
+                    s += 4.0;
+                }
+            }
+            (c, s)
+        })
+        .collect();
     eligible.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    // Use Singleton when >= 2 singleton payoff cards exist (Smart Auto-Battle plays Singleton cleanly)
-    let singleton_payoffs = eligible
-        .iter()
-        .filter(|(c, _)| c.mechanics.singleton_check)
-        .count();
-    let use_singleton = singleton_payoffs >= 2 && eligible.len() >= 9;
-
-    // Gate heavy Charge / Smoke spenders behind available or innate generators (>= 2)
-    let innate_charge = key_page_has_innate_charge(&passive_defs);
-    let innate_smoke = key_page_has_innate_smoke(kp, &passive_defs);
     let max_copies_for = |c: &CombatPage| -> usize {
         let cap = if use_singleton { 1 } else { c.rarity.max_deck_copies() };
         if theorycraft_all {
@@ -1972,6 +3037,29 @@ fn build_optimal_deck(
             available_cards.get(&c.id).copied().unwrap_or(0).min(cap)
         }
     };
+    let is_unlock_engine = |c: &CombatPage| -> bool {
+        use_singleton && c.script.to_ascii_lowercase().contains("unlock")
+    };
+    let is_all_light_blocked = |c: &CombatPage| -> bool {
+        mode == Playstyle::SmartAuto && is_all_light_cost_card(c)
+    };
+
+    if !use_singleton {
+        let non_singleton_copies: usize = eligible
+            .iter()
+            .filter(|(c, _)| !is_singleton_payoff_card(c) && !is_all_light_blocked(c))
+            .map(|(c, _)| max_copies_for(c))
+            .sum();
+        if non_singleton_copies >= 9 {
+            eligible.retain(|(c, _)| !is_singleton_payoff_card(c));
+        }
+    }
+
+    // Gate Charge spenders behind generators, and Smoke cards behind actual Puffy Brume / Smoke synergy
+    let innate_charge = key_page_has_innate_charge(passive_defs);
+    let is_charge_kp = key_page_is_charge_archetype(kp, passive_defs);
+    let has_puffy = key_page_has_puffy_brume(kp, passive_defs);
+    let innate_smoke = has_puffy && key_page_has_innate_smoke(kp, passive_defs);
     let avail_charge_gens: usize = eligible
         .iter()
         .filter(|(c, _)| is_charge_generator_card(c))
@@ -1982,14 +3070,30 @@ fn build_optimal_deck(
         .filter(|(c, _)| is_smoke_generator_card(c))
         .map(|(c, _)| max_copies_for(c))
         .sum();
-    let allow_charge_spenders = innate_charge || avail_charge_gens >= 2;
-    let allow_smoke_spenders = innate_smoke || avail_smoke_gens >= 2;
-    if !allow_charge_spenders || !allow_smoke_spenders {
+    let allow_charge_spenders = avail_charge_gens + usize::from(innate_charge) >= 2;
+    let allow_smoke_spenders = has_puffy && (innate_smoke || avail_smoke_gens >= 2);
+    if is_charge_kp && allow_charge_spenders && avail_charge_gens >= 1 {
+        for (c, s) in &mut eligible {
+            if is_charge_spender_card(c) {
+                *s += 5.0;
+            }
+        }
+        eligible.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    let thumb_kp = key_page_is_thumb_ammo(kp, passive_defs);
+    let avail_thumb_ammo: usize = eligible
+        .iter()
+        .filter(|(c, _)| is_thumb_ammo_card(c) || c.range == CardRange::Far)
+        .map(|(c, _)| max_copies_for(c))
+        .sum();
+    if !allow_charge_spenders || !allow_smoke_spenders || !has_puffy {
         let ungated_copies: usize = eligible
             .iter()
             .filter(|(c, _)| {
-                (allow_charge_spenders || !is_charge_spender_card(c))
+                !is_all_light_blocked(c)
+                    && (allow_charge_spenders || !is_charge_spender_card(c))
                     && (allow_smoke_spenders || !is_smoke_spender_card(c))
+                    && (has_puffy || !is_smoke_generator_card(c))
             })
             .map(|(c, _)| max_copies_for(c))
             .sum();
@@ -1997,21 +3101,28 @@ fn build_optimal_deck(
             eligible.retain(|(c, _)| {
                 (allow_charge_spenders || !is_charge_spender_card(c))
                     && (allow_smoke_spenders || !is_smoke_spender_card(c))
+                    && (has_puffy || !is_smoke_generator_card(c))
             });
         }
     }
-    let mut charge_gens_in_deck = if innate_charge { 2usize } else { 0usize };
+    let mut charge_gens_in_deck = usize::from(innate_charge);
+    let mut charge_gen_cards = 0usize;
+    let mut charge_spenders_in_deck = 0usize;
     let mut smoke_gens_in_deck = if innate_smoke { 2usize } else { 0usize };
+    let charge_gen_soft_cap = if is_charge_kp { 3usize } else { 2usize };
 
     let mut deck: Vec<LorId> = Vec::with_capacity(9);
     let mut in_deck: HashMap<LorId, usize> = HashMap::new();
     let mut light_sum = 0.0f32;
     let mut draw_sum = 0.0f32;
+    let mut draw_cards_in_deck = 0usize;
     let mut cost_sum = 0i32;
     let mut econ_count = 0usize;
     let speed_dice = kp.map_or(1, |k| k.speed_dice);
     let max_econ_cards = if speed_dice <= 1 && max_chapter <= 2 {
         2
+    } else if speed_dice >= 3 {
+        5
     } else if target.long_fight && speed_dice >= 2 {
         4
     } else {
@@ -2022,52 +3133,92 @@ fn build_optimal_deck(
     let max_cost_sum = if speed_dice <= 1 {
         16
     } else if speed_dice == 2 {
-        17
+        15
     } else {
-        19
+        18
     };
     let mut high_cost_count = 0usize;
     let mut four_cost_count = 0usize;
     let reserve_high_for_mass = usize::from(target.enemy_has_mass_attack);
 
-    // Pass 1a: Seed Light-restore cards first so high-scoring Draw pages can never starve Light regen
-    let want_light_cards = if speed_dice >= 2 || target.long_fight { 2usize } else { 1usize };
-    let max_light_cards = if speed_dice >= 2 && target.long_fight { 3usize } else { 2usize };
-    let want_light_sum = if speed_dice >= 2 || target.long_fight { 2.5f32 } else { 1.0f32 };
+    // Pass 1a: Seed Light-restore cards first so high-scoring Draw/beatdown pages can never starve Light regen
+    let want_light_cards = if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight) {
+        3usize
+    } else if speed_dice >= 2 || target.long_fight {
+        2usize
+    } else {
+        1usize
+    };
+    let max_light_cards = if speed_dice >= 3 {
+        4usize
+    } else if speed_dice >= 2 && target.long_fight {
+        3usize
+    } else {
+        2usize
+    };
+    let max_light_seed_slots = if target.long_fight && speed_dice >= 2 && !use_singleton {
+        3usize
+    } else {
+        5usize
+    };
+    let want_light_sum = if speed_dice >= 3 {
+        3.5f32
+    } else if speed_dice >= 2 && target.long_fight {
+        3.0f32
+    } else if speed_dice >= 2 || target.long_fight {
+        2.0f32
+    } else {
+        1.0f32
+    };
     let mut light_cards = 0usize;
 
-    for tier in 0u8..=3 {
-        if light_cards >= max_light_cards
+    for tier in 0u8..=5 {
+        let tier_light_cap = if tier == 0 {
+            max_light_cards.min(2)
+        } else {
+            max_light_cards
+        };
+        if light_cards >= tier_light_cap
             || (light_cards >= want_light_cards && light_sum >= want_light_sum)
-            || deck.len() >= 5
+            || deck.len() >= max_light_seed_slots
         {
             break;
         }
-        if tier == 2 && (light_cards >= want_light_cards || light_sum >= 1.5) {
+        if tier == 4 && (light_cards >= want_light_cards || light_sum >= 1.5) {
             continue;
         }
-        if tier == 3 && (light_cards > 0 || light_sum >= 1.5) {
+        if tier == 5 && (light_cards > 0 || light_sum >= 1.5) {
             continue;
         }
         for (c, _) in &eligible {
-            if light_cards >= max_light_cards
+            if light_cards >= tier_light_cap
                 || (light_cards >= want_light_cards && light_sum >= want_light_sum)
-                || deck.len() >= 5
+                || deck.len() >= max_light_seed_slots
             {
                 break;
             }
+            if is_all_light_cost_card(c) {
+                continue;
+            }
             let m = c.effective_mechanics();
-            if m.light_gain <= 0.0
+            let gives_light = m.light_gain > 0.0 || is_unlock_engine(c);
+            if !gives_light
                 || is_regular_discard_card(c)
-                || (is_charge_spender_card(c) && charge_gens_in_deck < 2)
+                || (is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
                 || (is_smoke_spender_card(c) && smoke_gens_in_deck < 2)
             {
                 continue;
             }
+            let eff_light = if is_unlock_engine(c) { m.light_gain.max(1.0) } else { m.light_gain };
+            let conditional_light = is_charge_spender_card(c) || is_smoke_spender_card(c);
             let tier_match = match tier {
-                0 => c.cost <= 2 && m.light_gain > c.cost as f32,
-                1 => c.cost <= 2 && m.light_gain >= c.cost as f32,
-                2 => c.cost <= 2,
+                // Guarantee unconditional 0-cost Light restore first to prevent L=1 bricked hands.
+                0 => c.cost == 0 && eff_light > 0.0 && !conditional_light,
+                1 => c.cost <= 1 && eff_light > c.cost as f32 && !conditional_light,
+                2 => c.cost <= 2 && eff_light > c.cost as f32,
+                3 => c.cost <= 2 && eff_light >= c.cost as f32,
+                4 => c.cost <= 2,
                 _ => c.cost >= 3,
             };
             if !tier_match {
@@ -2078,9 +3229,9 @@ fn build_optimal_deck(
             } else {
                 c.rarity.max_deck_copies().min(2)
             };
-            while light_cards < max_light_cards
+            while light_cards < tier_light_cap
                 && !(light_cards >= want_light_cards && light_sum >= want_light_sum)
-                && deck.len() < 5
+                && deck.len() < max_light_seed_slots
                 && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
                 && available_cards.get(&c.id).copied().unwrap_or(0) > 0
                 && try_take_guarded(
@@ -2096,50 +3247,88 @@ fn build_optimal_deck(
                     &mut four_cost_count,
                     max_high_cost.saturating_sub(reserve_high_for_mass),
                     max_four_cost,
-                    None,
+                    Some(max_cost_sum),
                 )
             {
                 light_cards += 1;
+                if m.draw_cards > 0.0 || is_unlock_engine(c) {
+                    draw_cards_in_deck += 1;
+                }
                 if is_charge_generator_card(c) {
                     charge_gens_in_deck += 1;
+                    charge_gen_cards += 1;
+                }
+                if is_charge_spender_card(c) {
+                    charge_spenders_in_deck += 1;
                 }
                 if is_smoke_generator_card(c) {
                     smoke_gens_in_deck += 1;
+                }
+                if is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+                {
+                    break;
                 }
             }
         }
     }
 
     // Pass 1b: Seed Page-Draw setup pages second (prefer cost <= 2 first; dual Light+Draw from 1a already counts)
-    let want_draw_sum = if speed_dice >= 2 || target.long_fight { 2.0f32 } else { 1.0f32 };
+    let want_draw_cards = if speed_dice >= 3 {
+        3usize
+    } else if max_chapter >= 5 && speed_dice >= 2 {
+        2usize
+    } else {
+        1usize
+    };
+    let want_draw_sum = if speed_dice >= 3 {
+        3.0f32
+    } else if max_chapter >= 5 && speed_dice >= 2 {
+        2.5f32
+    } else if speed_dice >= 2 || target.long_fight {
+        2.0f32
+    } else {
+        1.0f32
+    };
     let max_seed_total = if speed_dice <= 1 && max_chapter <= 2 {
         2usize
+    } else if speed_dice >= 3 {
+        5usize
     } else if speed_dice >= 2 {
         4usize
     } else {
         3usize
     }
-    .max(light_cards + usize::from(speed_dice >= 2 || target.long_fight))
-    .min(if target.enemy_has_mass_attack { 5 } else { 6 });
+    .max((light_cards + want_draw_cards).min(6))
+    .min(if target.enemy_has_mass_attack && max_chapter < 5 { 5 } else { 6 });
 
     for allow_high_draw in [false, true] {
-        if draw_sum >= want_draw_sum || deck.len() >= max_seed_total {
+        if (draw_cards_in_deck >= want_draw_cards && draw_sum >= want_draw_sum)
+            || deck.len() >= max_seed_total
+        {
             break;
         }
-        if allow_high_draw && draw_sum >= 1.0 {
+        if allow_high_draw && draw_cards_in_deck >= want_draw_cards {
             break;
         }
         for (c, _) in &eligible {
-            if draw_sum >= want_draw_sum || deck.len() >= max_seed_total {
+            if (draw_cards_in_deck >= want_draw_cards && draw_sum >= want_draw_sum)
+                || deck.len() >= max_seed_total
+            {
                 break;
+            }
+            if is_all_light_blocked(c) {
+                continue;
             }
             if (!allow_high_draw && c.cost >= 3) || (allow_high_draw && c.cost < 3) {
                 continue;
             }
             let m = c.effective_mechanics();
-            if m.draw_cards <= 0.0
+            let gives_draw = m.draw_cards > 0.0 || is_unlock_engine(c);
+            if !gives_draw
                 || is_regular_discard_card(c)
-                || (is_charge_spender_card(c) && charge_gens_in_deck < 2)
+                || (is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
                 || (is_smoke_spender_card(c) && smoke_gens_in_deck < 2)
             {
                 continue;
@@ -2149,7 +3338,7 @@ fn build_optimal_deck(
             } else {
                 c.rarity.max_deck_copies().min(2)
             };
-            while draw_sum < want_draw_sum
+            while (draw_cards_in_deck < want_draw_cards || draw_sum < want_draw_sum)
                 && deck.len() < max_seed_total
                 && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
                 && available_cards.get(&c.id).copied().unwrap_or(0) > 0
@@ -2166,14 +3355,24 @@ fn build_optimal_deck(
                     &mut four_cost_count,
                     max_high_cost.saturating_sub(reserve_high_for_mass),
                     max_four_cost,
-                    None,
+                    Some(max_cost_sum),
                 )
             {
+                draw_cards_in_deck += 1;
                 if is_charge_generator_card(c) {
                     charge_gens_in_deck += 1;
+                    charge_gen_cards += 1;
+                }
+                if is_charge_spender_card(c) {
+                    charge_spenders_in_deck += 1;
                 }
                 if is_smoke_generator_card(c) {
                     smoke_gens_in_deck += 1;
+                }
+                if is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+                {
+                    break;
                 }
             }
         }
@@ -2204,8 +3403,10 @@ fn build_optimal_deck(
             if deck.len() >= 9 || mass_have >= want_mass {
                 break;
             }
-            if !answers_mass(c)
-                || (is_charge_spender_card(c) && charge_gens_in_deck < 2)
+            if is_all_light_blocked(c)
+                || !answers_mass(c)
+                || (is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
                 || (is_smoke_spender_card(c) && smoke_gens_in_deck < 2)
             {
                 continue;
@@ -2232,31 +3433,44 @@ fn build_optimal_deck(
                 )
             {
                 mass_have += 1;
+                if c.effective_mechanics().draw_cards > 0.0 || is_unlock_engine(c) {
+                    draw_cards_in_deck += 1;
+                }
                 if is_charge_generator_card(c) {
                     charge_gens_in_deck += 1;
+                    charge_gen_cards += 1;
+                }
+                if is_charge_spender_card(c) {
+                    charge_spenders_in_deck += 1;
                 }
                 if is_smoke_generator_card(c) {
                     smoke_gens_in_deck += 1;
+                }
+                if is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+                {
+                    break;
                 }
             }
         }
     }
 
     // Pass 1d: Seed Charge / Smoke generators if spenders sit in top eligible picks and generators are short
+    let want_charge_gens = if is_charge_kp { 3usize } else { 2usize };
     if allow_charge_spenders
-        && charge_gens_in_deck < 2
-        && eligible.iter().take(15).any(|(c, _)| is_charge_spender_card(c))
+        && charge_gens_in_deck < want_charge_gens
+        && (is_charge_kp || eligible.iter().take(15).any(|(c, _)| is_charge_spender_card(c)))
     {
         for (c, _) in &eligible {
-            if deck.len() >= 9 || charge_gens_in_deck >= 2 {
+            if deck.len() >= 9 || charge_gens_in_deck >= want_charge_gens {
                 break;
             }
-            if !is_charge_generator_card(c) {
+            if is_all_light_blocked(c) || !is_charge_generator_card(c) {
                 continue;
             }
             let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies() };
             while deck.len() < 9
-                && charge_gens_in_deck < 2
+                && charge_gens_in_deck < want_charge_gens
                 && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
                 && available_cards.get(&c.id).copied().unwrap_or(0) > 0
                 && try_take_guarded(
@@ -2276,12 +3490,118 @@ fn build_optimal_deck(
                 )
             {
                 charge_gens_in_deck += 1;
+                charge_gen_cards += 1;
+                if c.effective_mechanics().draw_cards > 0.0 || is_unlock_engine(c) {
+                    draw_cards_in_deck += 1;
+                }
                 if is_smoke_generator_card(c) {
                     smoke_gens_in_deck += 1;
                 }
             }
         }
     }
+
+    // Pass 1e: Second-chance Draw (now that Charge gens are seeded, e.g. Leap) + Charge spender seed
+    if draw_cards_in_deck < want_draw_cards && deck.len() < 7 {
+        for (c, _) in &eligible {
+            if draw_cards_in_deck >= want_draw_cards || deck.len() >= 7 {
+                break;
+            }
+            if is_all_light_blocked(c) || is_regular_discard_card(c) {
+                continue;
+            }
+            let m = c.effective_mechanics();
+            if !(m.draw_cards > 0.0 || is_unlock_engine(c)) {
+                continue;
+            }
+            if (is_charge_spender_card(c)
+                && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
+                || (is_smoke_spender_card(c) && smoke_gens_in_deck < 2)
+            {
+                continue;
+            }
+            let max_c = if use_singleton || c.cost >= 3 {
+                1
+            } else {
+                c.rarity.max_deck_copies().min(2)
+            };
+            while draw_cards_in_deck < want_draw_cards
+                && deck.len() < 7
+                && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                && available_cards.get(&c.id).copied().unwrap_or(0) > 0
+                && try_take_guarded(
+                    c,
+                    &mut deck,
+                    &mut in_deck,
+                    available_cards,
+                    &mut light_sum,
+                    &mut draw_sum,
+                    &mut cost_sum,
+                    &mut econ_count,
+                    &mut high_cost_count,
+                    &mut four_cost_count,
+                    max_high_cost,
+                    max_four_cost,
+                    Some(max_cost_sum),
+                )
+            {
+                draw_cards_in_deck += 1;
+                if is_charge_generator_card(c) {
+                    charge_gens_in_deck += 1;
+                    charge_gen_cards += 1;
+                }
+                if is_charge_spender_card(c) {
+                    charge_spenders_in_deck += 1;
+                }
+                if is_smoke_generator_card(c) {
+                    smoke_gens_in_deck += 1;
+                }
+                if is_charge_spender_card(c)
+                    && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    if is_charge_kp && allow_charge_spenders && charge_gens_in_deck >= 2 && charge_spenders_in_deck == 0 {
+        for (c, _) in &eligible {
+            if deck.len() >= 9 || charge_spenders_in_deck >= 2 {
+                break;
+            }
+            if is_all_light_blocked(c)
+                || !is_charge_spender_card(c)
+                || charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+            {
+                continue;
+            }
+            let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies() };
+            while deck.len() < 9
+                && charge_spenders_in_deck < 2
+                && !charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+                && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                && available_cards.get(&c.id).copied().unwrap_or(0) > 0
+                && try_take_guarded(
+                    c,
+                    &mut deck,
+                    &mut in_deck,
+                    available_cards,
+                    &mut light_sum,
+                    &mut draw_sum,
+                    &mut cost_sum,
+                    &mut econ_count,
+                    &mut high_cost_count,
+                    &mut four_cost_count,
+                    max_high_cost,
+                    max_four_cost,
+                    Some(max_cost_sum),
+                )
+            {
+                charge_spenders_in_deck += 1;
+            }
+        }
+    }
+
     if allow_smoke_spenders
         && smoke_gens_in_deck < 2
         && eligible.iter().take(15).any(|(c, _)| is_smoke_spender_card(c))
@@ -2290,7 +3610,7 @@ fn build_optimal_deck(
             if deck.len() >= 9 || smoke_gens_in_deck >= 2 {
                 break;
             }
-            if !is_smoke_generator_card(c) {
+            if is_all_light_blocked(c) || !is_smoke_generator_card(c) {
                 continue;
             }
             let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies() };
@@ -2317,27 +3637,48 @@ fn build_optimal_deck(
                 smoke_gens_in_deck += 1;
                 if is_charge_generator_card(c) {
                     charge_gens_in_deck += 1;
+                    charge_gen_cards += 1;
                 }
             }
         }
     }
 
-    // Pass 2: Fill remaining slots up to 9 with strongest clash/damage pages, keeping econ & Light curve balanced
+    // Pass 2: Fill remaining slots up to 9 with strongest clash/damage pages, keeping econ, Charge gens, & Light curve balanced
     for (c, _) in &eligible {
         if deck.len() >= 9 {
             break;
         }
+        if is_all_light_blocked(c) {
+            continue;
+        }
         if econ_count >= max_econ_cards && is_pure_econ_card(c) {
             continue;
         }
-        if (is_charge_spender_card(c) && charge_gens_in_deck < 2)
+        let charge_gen_capped = is_charge_generator_card(c)
+            && charge_gen_cards >= charge_gen_soft_cap
+            && !(charge_spenders_in_deck > 0 && charge_gens_in_deck < 2 * charge_spenders_in_deck + 1);
+        if charge_gen_capped {
+            continue;
+        }
+        if (is_charge_spender_card(c)
+            && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
             || (is_smoke_spender_card(c) && smoke_gens_in_deck < 2)
         {
             continue;
         }
-        let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies() };
+        let max_c = if use_singleton || is_all_light_cost_card(c) {
+            1
+        } else {
+            c.rarity.max_deck_copies()
+        };
         while deck.len() < 9
             && !(econ_count >= max_econ_cards && is_pure_econ_card(c))
+            && !(is_charge_generator_card(c)
+                && charge_gen_cards >= charge_gen_soft_cap
+                && !(charge_spenders_in_deck > 0
+                    && charge_gens_in_deck < 2 * charge_spenders_in_deck + 1))
+            && !(is_charge_spender_card(c)
+                && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
             && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
             && available_cards.get(&c.id).copied().unwrap_or(0) > 0
             && try_take_guarded(
@@ -2358,6 +3699,10 @@ fn build_optimal_deck(
         {
             if is_charge_generator_card(c) {
                 charge_gens_in_deck += 1;
+                charge_gen_cards += 1;
+            }
+            if is_charge_spender_card(c) {
+                charge_spenders_in_deck += 1;
             }
             if is_smoke_generator_card(c) {
                 smoke_gens_in_deck += 1;
@@ -2365,25 +3710,169 @@ fn build_optimal_deck(
         }
     }
 
-    // Pass 3: Fallback fill if cost guard / econ cap skipped cards and deck < 9; prefer <= 2 cost first
-    for allow_high in [false, true] {
-        if deck.len() >= 9 {
-            break;
+    // Pass 3: Fallback fill if cost guard / econ cap skipped cards and deck < 9; prefer <= 2 cost & non-all-light first
+    for allow_all_light in [false, true] {
+        for allow_spenders in [false, true] {
+            for allow_high in [false, true] {
+                if deck.len() >= 9 {
+                    break;
+                }
+                for (c, _) in &eligible {
+                    if deck.len() >= 9 {
+                        break;
+                    }
+                    if !allow_all_light && is_all_light_blocked(c) {
+                        continue;
+                    }
+                    if !allow_high && c.cost >= 3 {
+                        continue;
+                    }
+                    if !allow_spenders
+                        && ((is_charge_spender_card(c)
+                            && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
+                            || (is_smoke_spender_card(c) && smoke_gens_in_deck < 2))
+                    {
+                        continue;
+                    }
+                    let max_c = if use_singleton || is_all_light_cost_card(c) {
+                        1
+                    } else {
+                        c.rarity.max_deck_copies()
+                    };
+                    while deck.len() < 9
+                        && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                        && available_cards.get(&c.id).copied().unwrap_or(0) > 0
+                    {
+                        if !allow_spenders
+                            && is_charge_spender_card(c)
+                            && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
+                        {
+                            break;
+                        }
+                        take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                        if is_charge_generator_card(c) {
+                            charge_gens_in_deck += 1;
+                        }
+                        if is_charge_spender_card(c) {
+                            charge_spenders_in_deck += 1;
+                        }
+                        if is_smoke_generator_card(c) {
+                            smoke_gens_in_deck += 1;
+                        }
+                    }
+                }
+            }
         }
-        for (c, _) in &eligible {
-            if deck.len() >= 9 {
-                break;
-            }
-            if !allow_high && c.cost >= 3 {
-                continue;
-            }
-            let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies() };
-            while deck.len() < 9
-                && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+    }
+
+    // Final repair pass: enforce Charge generator:spender ratio and Thumb/Ammo minimum quota.
+    let score_by_id: HashMap<LorId, f32> = eligible.iter().map(|(c, s)| (c.id.clone(), *s)).collect();
+    while charge_spenders_in_deck > 0 && charge_gens_in_deck < 2 * charge_spenders_in_deck {
+        let Some((rm_idx, _)) = deck
+            .iter()
+            .enumerate()
+            .filter(|(_, cid)| db.combat_pages.get(*cid).is_some_and(is_charge_spender_card))
+            .min_by(|(_, a), (_, b)| {
+                let sa = score_by_id.get(*a).copied().unwrap_or(0.0);
+                let sb = score_by_id.get(*b).copied().unwrap_or(0.0);
+                sa.total_cmp(&sb)
+            })
+        else {
+            break;
+        };
+        let Some(repl) = eligible.iter().find(|(c, _)| {
+            !is_all_light_blocked(c)
+                && !is_charge_spender_card(c)
+                && (allow_smoke_spenders || !is_smoke_spender_card(c))
+                && (has_puffy || !is_smoke_generator_card(c))
+                && in_deck.get(&c.id).copied().unwrap_or(0)
+                    < (if use_singleton { 1 } else { c.rarity.max_deck_copies() })
                 && available_cards.get(&c.id).copied().unwrap_or(0) > 0
-            {
-                take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+        }) else {
+            break;
+        };
+        let removed_id = deck.swap_remove(rm_idx);
+        if let Some(cnt) = in_deck.get_mut(&removed_id) {
+            *cnt = cnt.saturating_sub(1);
+        }
+        *available_cards.entry(removed_id).or_insert(0) += 1;
+        charge_spenders_in_deck = charge_spenders_in_deck.saturating_sub(1);
+        take_card(
+            repl.0,
+            &mut deck,
+            &mut in_deck,
+            available_cards,
+            &mut light_sum,
+            &mut draw_sum,
+            &mut cost_sum,
+            &mut econ_count,
+        );
+        if is_charge_generator_card(repl.0) {
+            charge_gens_in_deck += 1;
+        }
+    }
+
+    if thumb_kp && avail_thumb_ammo >= 3 {
+        let mut have_ammo = deck
+            .iter()
+            .filter(|cid| {
+                db.combat_pages
+                    .get(*cid)
+                    .is_some_and(|c| is_thumb_ammo_card(c) || c.range == CardRange::Far)
+            })
+            .count();
+        while have_ammo < 3 {
+            let Some((rm_idx, _)) = deck
+                .iter()
+                .enumerate()
+                .filter(|(_, cid)| {
+                    db.combat_pages.get(*cid).is_some_and(|c| {
+                        !is_thumb_ammo_card(c)
+                            && c.range != CardRange::Far
+                            && !is_pure_econ_card(c)
+                            && !(charge_spenders_in_deck > 0 && is_charge_generator_card(c))
+                    })
+                })
+                .min_by(|(_, a), (_, b)| {
+                    let sa = score_by_id.get(*a).copied().unwrap_or(0.0);
+                    let sb = score_by_id.get(*b).copied().unwrap_or(0.0);
+                    sa.total_cmp(&sb)
+                })
+            else {
+                break;
+            };
+            let Some(repl) = eligible.iter().find(|(c, _)| {
+                (is_thumb_ammo_card(c) || c.range == CardRange::Far)
+                    && !(is_charge_spender_card(c)
+                        && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck))
+                    && in_deck.get(&c.id).copied().unwrap_or(0)
+                        < (if use_singleton { 1 } else { c.rarity.max_deck_copies() })
+                    && available_cards.get(&c.id).copied().unwrap_or(0) > 0
+            }) else {
+                break;
+            };
+            let removed_id = deck.swap_remove(rm_idx);
+            if let Some(cnt) = in_deck.get_mut(&removed_id) {
+                *cnt = cnt.saturating_sub(1);
             }
+            *available_cards.entry(removed_id).or_insert(0) += 1;
+            take_card(
+                repl.0,
+                &mut deck,
+                &mut in_deck,
+                available_cards,
+                &mut light_sum,
+                &mut draw_sum,
+                &mut cost_sum,
+                &mut econ_count,
+            );
+            if is_charge_generator_card(repl.0) {
+                charge_gens_in_deck += 1;
+            }
+            if is_charge_spender_card(repl.0) {
+                charge_spenders_in_deck += 1;
+            }
+            have_ammo += 1;
         }
     }
 
@@ -2392,12 +3881,24 @@ fn build_optimal_deck(
 
 fn is_pure_econ_card(card: &CombatPage) -> bool {
     let m = card.effective_mechanics();
-    if m.light_gain <= 0.0 && m.draw_cards <= 0.0 {
+    let has_econ = m.light_gain > 0.0 || m.draw_cards > 0.0;
+    if !has_econ && !is_charge_generator_card(card) {
         return false;
     }
     let max_die = card.dice.iter().map(|d| d.avg()).fold(0.0f32, f32::max);
     let sum_dice: f32 = card.dice.iter().map(|d| d.avg()).sum();
-    card.cost <= 1 && max_die < 5.5 && sum_dice < 9.0
+    let avg_die = {
+        let mut s = 0.0f32;
+        let mut n = 0usize;
+        for d in &card.dice {
+            if d.detail != BehaviourDetail::None {
+                s += d.avg();
+                n += 1;
+            }
+        }
+        if n == 0 { 0.0 } else { s / n as f32 }
+    };
+    card.cost <= 1 && ((has_econ && max_die < 5.5 && sum_dice < 9.0) || avg_die < 5.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2416,21 +3917,22 @@ fn try_take_guarded(
     max_four_cost: usize,
     max_cost_sum_opt: Option<i32>,
 ) -> bool {
-    if c.cost >= 4 && *four_cost_count >= max_four_cost {
+    let eff_cost = if is_all_light_cost_card(c) { 4 } else { c.cost };
+    if eff_cost >= 4 && *four_cost_count >= max_four_cost {
         return false;
     }
-    if c.cost >= 3 && *high_cost_count >= effective_max_high {
+    if eff_cost >= 3 && *high_cost_count >= effective_max_high {
         return false;
     }
     if let Some(max_sum) = max_cost_sum_opt
-        && c.cost >= 2
-        && (*cost_sum + c.cost) > max_sum
+        && eff_cost >= 2
+        && (*cost_sum + eff_cost) > max_sum
     {
         return false;
     }
-    if c.cost >= 3 {
+    if eff_cost >= 3 {
         *high_cost_count += 1;
-        if c.cost >= 4 {
+        if eff_cost >= 4 {
             *four_cost_count += 1;
         }
     }
@@ -2465,6 +3967,56 @@ fn take_card(
     }
 }
 
+pub(crate) fn evaluate_squad_score(
+    db: &GameDatabase,
+    squad: &FloorSquad,
+    snap: &SaveSnapshot,
+    target_stage: Option<&StageDef>,
+    mode: Playstyle,
+) -> f32 {
+    let target = build_target_profile(db, target_stage);
+    let (floor_bias, _) = sephirah_synergy_bias(db, snap, squad.sephirah);
+    let discard_cards = count_discard_cards(db, &snap.total_owned_cards);
+    let target_dmg_mults = [target.slash_mult, target.pierce_mult, target.blunt_mult];
+    let mut total = 0.0f32;
+    for lib in squad.librarians.iter().filter(|l| !l.is_reserve) {
+        let kp_opt = db.key_pages.get(&lib.key_page_id);
+        if let Some(kp) = kp_opt {
+            total += score_key_page(db, kp, &target, &floor_bias, mode, discard_cards);
+            let kp_ranged = kp.allows_ranged();
+            let kp_melee = kp.allows_melee();
+            let kp_discard = key_page_is_discard_dependent(db, kp) && discard_cards >= 2;
+            for pid in &lib.attributed_passive_ids {
+                if let Some(pd) = db.passives.get(pid) {
+                    total += score_passive(
+                        pd,
+                        &floor_bias,
+                        target_dmg_mults,
+                        mode,
+                        target.total_enemies,
+                        target.long_fight,
+                        kp_ranged,
+                        kp_melee,
+                        kp_discard,
+                    );
+                }
+            }
+        }
+        let passive_defs: Vec<&PassiveDef> = kp_opt
+            .into_iter()
+            .flat_map(|k| k.passives.iter().map(|p| &p.id))
+            .chain(lib.attributed_passive_ids.iter())
+            .filter_map(|id| db.passives.get(id))
+            .collect();
+        for cid in &lib.deck {
+            if let Some(card) = db.combat_pages.get(cid) {
+                total += score_combat_page(card, &target, &floor_bias, mode, &passive_defs, kp_opt);
+            }
+        }
+    }
+    total
+}
+
 fn compute_squad_diffs(
     db: &GameDatabase,
     cur: &FloorSquad,
@@ -2485,7 +4037,7 @@ fn compute_squad_diffs(
                     format!("+{} Speed Die & higher HP/BP ({}/{} vs {}/{})", nk.speed_dice - ok.speed_dice, nk.hp, nk.bp, ok.hp, ok.bp)
                 }
                 (_, Some(nk)) => {
-                    format!("Stronger stats ({} HP / {} BP / {} Cost) & resistances", nk.hp, nk.bp, nk.passive_cost)
+                    format!("Stronger stats ({} HP / {} BP) & resistances", nk.hp, nk.bp)
                 }
                 _ => "Higher overall Key Page value".to_string(),
             };
@@ -2635,9 +4187,9 @@ mod tests {
         };
 
         for p in [&instant_cooking, &hook] {
-            let s1 = score_passive(p, &bias, Playstyle::SmartAuto, 1, true, false, true, false);
-            let s2 = score_passive(p, &bias, Playstyle::SmartAuto, 2, true, false, true, false);
-            let s3 = score_passive(p, &bias, Playstyle::SmartAuto, 3, true, false, true, false);
+            let s1 = score_passive(p, &bias, [1.0; 3], Playstyle::SmartAuto, 1, true, false, true, false);
+            let s2 = score_passive(p, &bias, [1.0; 3], Playstyle::SmartAuto, 2, true, false, true, false);
+            let s3 = score_passive(p, &bias, [1.0; 3], Playstyle::SmartAuto, 3, true, false, true, false);
             assert_eq!(s1, 0.0, "{} must score 0.0 on 1-enemy stage", p.name);
             assert!(
                 s2 > 0.0 && s2 < s3 * 0.35,
@@ -2734,29 +4286,29 @@ mod tests {
         };
 
         assert_eq!(
-            score_passive(&ranged_passive, &bias, Playstyle::SmartAuto, 3, false, false, true, false),
+            score_passive(&ranged_passive, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, false, true, false),
             0.0,
             "Ranged passive must score 0.0 on melee-only Key Page"
         );
         assert!(
-            score_passive(&ranged_passive, &bias, Playstyle::SmartAuto, 3, false, true, false, false) > 5.0,
+            score_passive(&ranged_passive, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, true, false, false) > 5.0,
             "Ranged passive must retain > 5.0 on ranged Key Page"
         );
         assert!(
-            score_passive(&restfulness, &bias, Playstyle::SmartAuto, 3, true, false, true, false) < 1.5,
+            score_passive(&restfulness, &bias, [1.0; 3], Playstyle::SmartAuto, 3, true, false, true, false) < 1.5,
             "Restfulness must fall below the 1.5 attribution threshold in SmartAuto"
         );
         assert_eq!(
-            score_passive(&best_choice, &bias, Playstyle::SmartAuto, 3, false, false, true, false),
+            score_passive(&best_choice, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, false, true, false),
             0.0,
             "Discard passive must score 0.0 without Discard synergy"
         );
         assert!(
-            score_passive(&best_choice, &bias, Playstyle::SmartAuto, 3, false, false, true, true) > 3.0,
+            score_passive(&best_choice, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, false, true, true) > 3.0,
             "Discard passive must keep > 3.0 on Discard Key Page"
         );
-        let bf_long = score_passive(&blind_fire, &bias, Playstyle::SmartAuto, 4, true, false, true, false);
-        let perm_long = score_passive(&perm_power, &bias, Playstyle::SmartAuto, 4, true, false, true, false);
+        let bf_long = score_passive(&blind_fire, &bias, [1.0; 3], Playstyle::SmartAuto, 4, true, false, true, false);
+        let perm_long = score_passive(&perm_power, &bias, [1.0; 3], Playstyle::SmartAuto, 4, true, false, true, false);
         assert!(
             bf_long < perm_long,
             "Scene-1 Blind Fire ({bf_long}) must score below permanent +1 Power ({perm_long}) on long fights"
@@ -2978,9 +4530,9 @@ mod tests {
         assert_eq!(count_discard_cards(&db, &avail), 2);
 
         let bias = FloorBias::default();
-        assert_eq!(score_passive(&best_choice, &bias, Playstyle::SmartAuto, 3, false, true, true, false), 0.0);
-        assert_eq!(score_passive(&ammo_supply, &bias, Playstyle::SmartAuto, 3, false, false, true, false), 0.0);
-        assert!(score_passive(&ammo_supply, &bias, Playstyle::SmartAuto, 3, false, true, true, false) > 3.0);
+        assert_eq!(score_passive(&best_choice, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, true, true, false), 0.0);
+        assert_eq!(score_passive(&ammo_supply, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, false, true, false), 0.0);
+        assert!(score_passive(&ammo_supply, &bias, [1.0; 3], Playstyle::SmartAuto, 3, false, true, true, false) > 3.0);
     }
 
     #[test]
@@ -3072,11 +4624,16 @@ mod tests {
         assert!(!deck_no_gens.contains(&rip_space.id), "Rip Space must be gated out without Charge generators");
         assert!(!deck_no_gens.contains(&smoke_smash.id), "Smoke Smash must be gated out without Smoke generators");
 
-        let mut avail_with_gens = avail_no_gens.clone();
-        avail_with_gens.insert(rip_space.id.clone(), 2);
-        avail_with_gens.insert(smoke_smash.id.clone(), 2);
-        avail_with_gens.insert(energy_cycle.id.clone(), 3);
-        avail_with_gens.insert(exhale_smoke.id.clone(), 3);
+        let mut avail_with_gens = HashMap::from([
+            (rip_space.id.clone(), 2),
+            (smoke_smash.id.clone(), 2),
+            (energy_cycle.id.clone(), 3),
+            (exhale_smoke.id.clone(), 3),
+            (filler_a.id.clone(), 3),
+            (filler_b.id.clone(), 3),
+            (filler_c.id.clone(), 3),
+            (filler_d.id.clone(), 3),
+        ]);
         let deck_with_gens = build_optimal_deck(
             &db,
             Some(&kp_plain),
@@ -3090,7 +4647,33 @@ mod tests {
         );
         assert_eq!(deck_with_gens.len(), 9);
         assert!(deck_with_gens.contains(&rip_space.id), "Rip Space should be allowed when >= 2 Charge generators exist");
-        assert!(deck_with_gens.contains(&smoke_smash.id), "Smoke Smash should be allowed when >= 2 Smoke generators exist");
+        assert!(!deck_with_gens.contains(&smoke_smash.id), "Non-Smoke Key Page must not take Smoke Smash without Puffy Brume");
+        assert!(!deck_with_gens.contains(&exhale_smoke.id), "Non-Smoke Key Page must not inject Exhale Smoke without Puffy Brume");
+
+        let kp_smoke = make_test_kp(250002, "Smiling Smoke", "Near", vec!["Smoke1"], vec![], vec![]);
+        let mut avail_smoke = HashMap::from([
+            (rip_space.id.clone(), 2),
+            (smoke_smash.id.clone(), 2),
+            (energy_cycle.id.clone(), 3),
+            (exhale_smoke.id.clone(), 3),
+            (filler_a.id.clone(), 3),
+            (filler_b.id.clone(), 3),
+            (filler_c.id.clone(), 3),
+            (filler_d.id.clone(), 3),
+        ]);
+        let deck_smoke = build_optimal_deck(
+            &db,
+            Some(&kp_smoke),
+            &[],
+            &mut avail_smoke,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        assert_eq!(deck_smoke.len(), 9);
+        assert!(deck_smoke.contains(&smoke_smash.id), "Smoke-innate Key Page should draft Smoke Smash when generators exist");
     }
 
     #[test]
@@ -3220,6 +4803,8 @@ mod tests {
                 ),
             ]),
             story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
         };
 
         assert!(can_unit_equip_key_page(&red_mist_kp, Sephirah::Gebura, 0));
@@ -3234,5 +4819,2298 @@ mod tests {
             !binah_res.optimal_squad.librarians[1].deck.contains(&stance_card.id),
             "Cards in Purple Tear stances 1..3 must remain reserved and never double-allocated"
         );
+    }
+
+    #[test]
+    fn ch6_ch7_passive_budget_ignores_rarity_cap_and_overcharge_is_avoided() {
+        let mut db = GameDatabase::default();
+        let mut stale_common = make_test_kp(240002, "Stale Common Page", "Near", vec![], vec![], vec![]);
+        stale_common.passive_cost = 6; // Simulate legacy XML/cached rarity cap
+
+        let mut donor_books = Vec::new();
+        for i in 0..4 {
+            let p_id = 300_000 + i;
+            let p_def = make_test_passive(
+                p_id,
+                "All Power",
+                "Gain +1 Power to all dice.",
+                3,
+                CilMechanics {
+                    power_bonus: 1.0,
+                    ..CilMechanics::default()
+                },
+            );
+            db.passives.insert(p_def.id.clone(), p_def);
+            let d_kp_id = 310_000 + i;
+            let mut d_kp = make_test_kp(d_kp_id, "Donor", "Near", vec![], vec![p_id], vec![]);
+            d_kp.rarity = ruina_core::Rarity::Common;
+            db.key_pages.insert(d_kp.id.clone(), d_kp);
+            donor_books.push(OwnedBookInstance {
+                book_id: LorId::vanilla(d_kp_id),
+                instance_id: 100 + i,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: vec![],
+                deck: vec![],
+                passives: vec![],
+                is_black_silence: false,
+            });
+        }
+        let target_inst = OwnedBookInstance {
+            book_id: stale_common.id.clone(),
+            instance_id: 1,
+            locked: false,
+            equipped_to_book_instance_id: -1,
+            donor_book_instance_ids: vec![],
+            deck: vec![],
+            passives: vec![],
+            is_black_silence: false,
+        };
+        db.key_pages.insert(stale_common.id.clone(), stale_common.clone());
+
+        let bias = FloorBias::default();
+        let mut locked6 = HashSet::from([1]);
+        let mut all_books = vec![target_inst];
+        all_books.extend(donor_books);
+
+        let (_, pass6, _) = pick_best_passives(
+            &db,
+            &stale_common,
+            6,
+            &all_books,
+            &mut locked6,
+            &bias,
+            [1.0; 3],
+            Playstyle::SmartAuto,
+            3,
+            false,
+            false,
+            false,
+        );
+        let cost6: i32 = pass6.iter().filter_map(|id| db.passives.get(id)).map(|p| p.cost).sum();
+        assert_eq!(cost6, 9, "Ch.6 10pt budget should allow 3x3=9pt even on passive_cost=6 page (got {cost6})");
+
+        let mut locked7 = HashSet::from([1]);
+        let (donors7, pass7, sources7) = pick_best_passives(
+            &db,
+            &stale_common,
+            7,
+            &all_books,
+            &mut locked7,
+            &bias,
+            [1.0; 3],
+            Playstyle::SmartAuto,
+            3,
+            false,
+            false,
+            false,
+        );
+        let cost7: i32 = pass7.iter().filter_map(|id| db.passives.get(id)).map(|p| p.cost).sum();
+        assert_eq!(cost7, 12, "Ch.7 12pt budget should allow 4x3=12pt on passive_cost=6 page (got {cost7})");
+
+        let strike_a = make_test_card(1010, "Strike A", 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+        let strike_b = make_test_card(1011, "Strike B", 1, CardRange::Near, "", "", CilMechanics { light_gain: 1.0, ..CilMechanics::default() }, vec![]);
+        let strike_c = make_test_card(1012, "Strike C", 1, CardRange::Near, "", "", CilMechanics { draw_cards: 1.0, ..CilMechanics::default() }, vec![]);
+        let mut owned_for_legality = HashMap::new();
+        let mut sample_deck = Vec::with_capacity(9);
+        for c in [&strike_a, &strike_b, &strike_c] {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+            owned_for_legality.insert(c.id.clone(), 3);
+            for _ in 0..3 {
+                sample_deck.push(c.id.clone());
+            }
+        }
+
+        let build7 = LibrarianBuild {
+            unit_index: 0,
+            name: "Lib".into(),
+            pinned: false,
+            is_reserve: false,
+            is_locked: false,
+            key_page_id: stale_common.id.clone(),
+            key_page_instance_id: 1,
+            attributed_donor_instances: donors7,
+            attributed_passive_ids: pass7,
+            attributed_passive_sources: sources7,
+            deck: sample_deck,
+                extra_decks: Vec::new(),
+        };
+        let issues = ruina_core::validate_squad_inventory_for_chapter(
+            &[build7],
+            &db,
+            &owned_for_legality,
+            7,
+        );
+        assert!(issues.is_empty(), "Legality must accept 12pt Ch.7 attribution: {issues:?}");
+
+        let overcharge = make_test_card(
+            506004,
+            "Overcharge",
+            2,
+            CardRange::Near,
+            "warpOvercharge",
+            "[On Use] Gain 10 Charge and become Immobilized next Scene",
+            CilMechanics {
+                charge_gain: 10.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let energy_cycle = make_test_card(
+            506002,
+            "Energy Cycle",
+            1,
+            CardRange::Near,
+            "warpCharge4",
+            "[On Use] Gain 4 Charge",
+            CilMechanics {
+                charge_gain: 4.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        for c in [&overcharge, &energy_cycle] {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+        }
+        assert!(!is_charge_generator_card(&overcharge), "Overcharge must not count as a safe Charge generator");
+        let mut avail = HashMap::from([
+            (overcharge.id.clone(), 3),
+            (energy_cycle.id.clone(), 3),
+            (strike_a.id.clone(), 3),
+            (strike_b.id.clone(), 3),
+            (strike_c.id.clone(), 3),
+        ]);
+        let deck = build_optimal_deck(
+            &db,
+            Some(&stale_common),
+            &[],
+            &mut avail,
+            &TargetProfile::default(),
+            &bias,
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        assert_eq!(deck.len(), 9);
+        assert!(!deck.contains(&overcharge.id), "Overcharge self-immobilize must be avoided in SmartAuto when alternatives exist");
+    }
+
+    #[test]
+    fn ch6_two_wave_sustain_light_curve_and_resist_handling() {
+        use ruina_core::{DiceBehaviour, StageWaveDef};
+        use ruina_save::{FloorSaveState, LibrarianSaveState, SaveSnapshot};
+
+        let mut db = GameDatabase::default();
+        let hauler = make_test_passive(
+            240016,
+            "Health Hauler",
+            "Recover 2 HP on a successful attack",
+            4,
+            CilMechanics {
+                hp_heal: 2.0,
+                ..CilMechanics::default()
+            },
+        );
+        let speed_p = make_test_passive(10002, "Speed", "Speed Dice +1", 4, CilMechanics { extra_speed_die: true, ..CilMechanics::default() });
+        let blunt_p = make_test_passive(
+            400001,
+            "Puppet Skeleton",
+            "Blunt Dice Power +1",
+            3,
+            CilMechanics {
+                blunt_power: 1.0,
+                ..CilMechanics::default()
+            },
+        );
+        let filler_p = make_test_passive(
+            100010,
+            "Skim",
+            "Gain 1 Haste on Scene Start",
+            2,
+            CilMechanics {
+                haste_gain: 1.0,
+                ..CilMechanics::default()
+            },
+        );
+        for p in [&hauler, &speed_p, &blunt_p, &filler_p] {
+            db.passives.insert(p.id.clone(), p.clone());
+        }
+
+        // 1. Two-wave Ch.6 stage sets long_fight = true and attributes Health Hauler
+        let mut enemy_kp = make_test_kp(150010, "Cane Fixer", "Near", vec![], vec![], vec![]);
+        enemy_kp.hp = 120;
+        enemy_kp.resists.blunt_hp = ResistLevel::Endure;
+        db.enemy_key_pages.insert(enemy_kp.id.clone(), enemy_kp.clone());
+        db.enemy_units.insert(
+            LorId::vanilla(150010),
+            ruina_core::EnemyUnitDef {
+                id: LorId::vanilla(150010),
+                name: "Cane Fixer".into(),
+                book_id: enemy_kp.id.clone(),
+                deck_id: LorId::vanilla(150010),
+                drop_table: vec![],
+            },
+        );
+        let two_wave_ch6 = StageDef {
+            id: LorId::vanilla(50001),
+            name: "Liu Sec. 2".into(),
+            chapter: 6,
+            floor_num: 1,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![
+                StageWaveDef {
+                    units: vec![LorId::vanilla(150010), LorId::vanilla(150010)],
+                    available_number: 0,
+                },
+                StageWaveDef {
+                    units: vec![LorId::vanilla(150010), LorId::vanilla(150010)],
+                    available_number: 0,
+                },
+            ],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+        let prof_ch6 = build_target_profile(&db, Some(&two_wave_ch6));
+        assert!(prof_ch6.long_fight, "2-wave Ch.6 reception must trigger long_fight sustain");
+
+        let mut snap = SaveSnapshot {
+            version: String::new(),
+            chapter: 6,
+            opened_sephirah: vec![Sephirah::Yesod, Sephirah::Netzach],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: Vec::new(),
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: HashMap::new(),
+            owned_books: Vec::new(),
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::new(),
+            story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
+        };
+        let (yesod_bias, _) = sephirah_synergy_bias(&db, &snap, Sephirah::Yesod);
+        assert!(
+            score_passive(&hauler, &yesod_bias, [1.0; 3], Playstyle::SmartAuto, 4, prof_ch6.long_fight, false, true, false)
+                > score_passive(&filler_p, &yesod_bias, [1.0; 3], Playstyle::SmartAuto, 4, prof_ch6.long_fight, false, true, false),
+            "Health Hauler must outscore filler on 2-wave Ch.6"
+        );
+
+        // 2. Resist handling: Yesod's Blunt bias must not mask Blunt Endure (0.67x)
+        let one_wave_blunt_res = StageDef {
+            waves: vec![StageWaveDef {
+                units: vec![LorId::vanilla(150010)],
+                available_number: 0,
+            }],
+            ..two_wave_ch6.clone()
+        };
+        let prof_res = build_target_profile(&db, Some(&one_wave_blunt_res));
+        let mut blunt_card = make_test_card(9001, "Heavy Blunt", 2, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+        blunt_card.dice = vec![
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Hit, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Hit, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+        ];
+        let mut pierce_card = make_test_card(9002, "Sharp Pierce", 2, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+        pierce_card.dice = blunt_card.dice.iter().map(|d| DiceBehaviour { detail: BehaviourDetail::Penetrate, ..d.clone() }).collect();
+        let s_blunt = score_combat_page(&blunt_card, &prof_res, &yesod_bias, Playstyle::SmartAuto, &[], None);
+        let s_pierce = score_combat_page(&pierce_card, &prof_res, &yesod_bias, Playstyle::SmartAuto, &[], None);
+        assert!(s_pierce > s_blunt + 5.0, "Unresisted Pierce ({s_pierce}) must beat resisted Blunt ({s_blunt}) even on Yesod");
+
+        // snap already initialized above with chapter=6 and Yesod/Netzach opened
+        for seph in [Sephirah::Yesod, Sephirah::Netzach] {
+            snap.floors.insert(
+                seph,
+                FloorSaveState {
+                    sephirah: seph,
+                    level: 4,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: (0..4)
+                        .map(|i| LibrarianSaveState {
+                            unit_index: i,
+                            name: format!("Lib{i}"),
+                            name_id: -1,
+                            book_instance_id: -1,
+                            default_deck: vec![],
+                        })
+                        .collect(),
+                },
+            );
+        }
+        let best_floor = select_best_floor(&db, &snap, Some(&one_wave_blunt_res));
+        assert_eq!(best_floor.floor, Sephirah::Netzach, "Comparable Pierce floor must beat Blunt-resisted Yesod");
+
+        // 3. Light economy: 2-speed-dice deck must seed >= 3 Light-restore cards and cap cost_sum <= 15
+        let mut two_sd_kp = make_test_kp(250001, "Liu Fixer", "Near", vec![], vec![], vec![]);
+        two_sd_kp.speed_dice = 2;
+        let light_0 = make_test_card(9010, "Light 0", 0, CardRange::Near, "", "", CilMechanics { light_gain: 1.0, ..CilMechanics::default() }, vec![]);
+        let light_1 = make_test_card(9011, "Light 1", 1, CardRange::Near, "", "", CilMechanics { light_gain: 2.0, ..CilMechanics::default() }, vec![]);
+        let mut beat_3 = make_test_card(9012, "Cost 3 Beat", 3, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+        beat_3.dice = vec![
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Penetrate, min: 7, max: 11, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Penetrate, min: 6, max: 10, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Penetrate, min: 6, max: 10, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+        ];
+        let mut clash_2 = make_test_card(9013, "Cost 2 Clash", 2, CardRange::Near, "", "", CilMechanics { draw_cards: 1.0, ..CilMechanics::default() }, vec![]);
+        clash_2.dice = vec![
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Penetrate, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Penetrate, min: 5, max: 8, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+        ];
+        for c in [&light_0, &light_1, &beat_3, &clash_2] {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+        }
+        let mut avail = HashMap::from([
+            (light_0.id.clone(), 3),
+            (light_1.id.clone(), 3),
+            (beat_3.id.clone(), 3),
+            (clash_2.id.clone(), 3),
+        ]);
+        let deck = build_optimal_deck(
+            &db,
+            Some(&two_sd_kp),
+            &[],
+            &mut avail,
+            &prof_ch6,
+            &yesod_bias,
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        let light_cards = deck
+            .iter()
+            .filter(|id| db.combat_pages.get(id).is_some_and(|c| c.effective_mechanics().light_gain > 0.0))
+            .count();
+        let total_cost: i32 = deck.iter().filter_map(|id| db.combat_pages.get(id).map(|c| c.cost)).sum();
+        assert!(light_cards >= 3, "2-speed-dice deck must include >= 3 Light-restore cards (got {light_cards})");
+        assert!(total_cost <= 15, "2-speed-dice deck cost sum must be <= 15 (got {total_cost})");
+    }
+
+    #[test]
+    fn restricted_unit_cap_floor_locks_and_singleton_enforcement() {
+        use ruina_core::{validate_librarian_build, DiceBehaviour, LegalityIssue, StageWaveDef};
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+
+        let mut db = GameDatabase::default();
+        let mut strong_kp = make_test_kp(250099, "Top Page", "Near", vec![], vec![], vec![]);
+        strong_kp.hp = 110;
+        strong_kp.bp = 60;
+        strong_kp.speed_dice = 2;
+        db.key_pages.insert(strong_kp.id.clone(), strong_kp.clone());
+
+        for i in 1..=9 {
+            let mut c = make_test_card(
+                9500 + i,
+                &format!("SingCard {i}"),
+                1,
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics {
+                    singleton_check: i <= 2,
+                    light_gain: if i == 3 { 1.0 } else { 0.0 },
+                    draw_cards: if i == 4 { 1.0 } else { 0.0 },
+                    ..CilMechanics::default()
+                },
+                vec![],
+            );
+            c.dice = vec![
+                DiceBehaviour {
+                    btype: BehaviourType::Atk,
+                    detail: BehaviourDetail::Slash,
+                    min: 5,
+                    max: 9,
+                    script: String::new(),
+                    desc: String::new(),
+                    mechanics: CilMechanics::default(),
+                },
+                DiceBehaviour {
+                    btype: BehaviourType::Atk,
+                    detail: BehaviourDetail::Slash,
+                    min: 4,
+                    max: 8,
+                    script: String::new(),
+                    desc: String::new(),
+                    mechanics: CilMechanics::default(),
+                },
+            ];
+            db.combat_pages.insert(c.id.clone(), c);
+        }
+
+        let mut snap = SaveSnapshot {
+            version: String::new(),
+            chapter: 7,
+            opened_sephirah: vec![Sephirah::Keter, Sephirah::Malkuth, Sephirah::Yesod],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: Vec::new(),
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: (1..=9).map(|i| (LorId::vanilla(9500 + i), 3)).collect(),
+            owned_books: vec![OwnedBookInstance {
+                book_id: strong_kp.id.clone(),
+                instance_id: 1,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: Vec::new(),
+                deck: Vec::new(),
+                passives: Vec::new(),
+                is_black_silence: false,
+            }],
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::new(),
+            story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
+        };
+        for seph in [Sephirah::Keter, Sephirah::Malkuth, Sephirah::Yesod] {
+            snap.floors.insert(
+                seph,
+                FloorSaveState {
+                    sephirah: seph,
+                    level: 5,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: (0..5)
+                        .map(|i| LibrarianSaveState {
+                            unit_index: i,
+                            name: format!("U{i}"),
+                            name_id: -1,
+                            book_instance_id: -1,
+                            default_deck: vec![],
+                        })
+                        .collect(),
+                },
+            );
+        }
+
+        // 1. Stage with AvailableUnit=1 and ExceptFloor=[Keter, Yesod]
+        let solo_stage = StageDef {
+            id: LorId::vanilla(60002),
+            name: "Solo Test".into(),
+            chapter: 7,
+            floor_num: 1,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![],
+                available_number: 1,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![Sephirah::Keter, Sephirah::Yesod],
+            condition_stages: vec![],
+        };
+        let rec = select_best_floor(&db, &snap, Some(&solo_stage));
+        assert_eq!(rec.floor, Sephirah::Malkuth, "ExceptFloor must exclude Keter & Yesod");
+
+        let opt = optimize_floor_squad(
+            &db,
+            &snap,
+            Sephirah::Malkuth,
+            Playstyle::SmartAuto,
+            Some(&solo_stage),
+            &[],
+            false,
+        );
+        assert_eq!(
+            opt.optimal_squad.librarians.len(),
+            5,
+            "All 5 unlocked librarians should be built (1 active + 4 reserves)"
+        );
+        assert!(!opt.optimal_squad.librarians[0].is_reserve);
+        assert!(opt.optimal_squad.librarians[1..].iter().all(|l| l.is_reserve));
+        assert_eq!(
+            opt.optimal_squad.librarians[0].key_page_instance_id, 1,
+            "Active slot must claim top Key Page without reserve theft"
+        );
+        let issues = validate_librarian_build(
+            &opt.optimal_squad.librarians[0],
+            &db,
+            Some(&strong_kp),
+        );
+        assert!(
+            !issues
+                .iter()
+                .any(|i| matches!(i, LegalityIssue::BrokenSingleton { .. })),
+            "Optimizer must never break Singleton legality: {:?}",
+            issues
+        );
+
+        // 2. Ensemble stage 70003 locks to Hod even without XML FloorOnly
+        let ens_hod = StageDef {
+            id: LorId::vanilla(70003),
+            name: "Ensemble Hod".into(),
+            chapter: 7,
+            floor_num: 1,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+        assert_eq!(select_best_floor(&db, &snap, Some(&ens_hod)).floor, Sephirah::Hod);
+    }
+
+    #[test]
+    fn reserve_slots_equipped_without_stealing_from_active() {
+        use ruina_core::{DiceBehaviour, StageWaveDef};
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+
+        let mut db = GameDatabase::default();
+        let mut strong_kp = make_test_kp(250050, "Nikolai", "Near", vec![], vec![], vec![]);
+        strong_kp.hp = 105;
+        strong_kp.bp = 58;
+        strong_kp.speed_dice = 2;
+        db.key_pages.insert(strong_kp.id.clone(), strong_kp.clone());
+
+        let mut backup_kp = make_test_kp(240050, "Bench Page", "Near", vec![], vec![], vec![]);
+        backup_kp.hp = 72;
+        backup_kp.bp = 40;
+        backup_kp.speed_dice = 1;
+        db.key_pages.insert(backup_kp.id.clone(), backup_kp.clone());
+
+        for i in 1..=9 {
+            let mut c = make_test_card(
+                9600 + i,
+                &format!("Card {i}"),
+                1,
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics {
+                    light_gain: if i <= 2 { 1.0 } else { 0.0 },
+                    draw_cards: if i == 3 { 1.0 } else { 0.0 },
+                    ..CilMechanics::default()
+                },
+                vec![],
+            );
+            c.dice = vec![DiceBehaviour {
+                btype: BehaviourType::Atk,
+                detail: BehaviourDetail::Slash,
+                min: 5,
+                max: 9,
+                script: String::new(),
+                desc: String::new(),
+                mechanics: CilMechanics::default(),
+            }];
+            db.combat_pages.insert(c.id.clone(), c);
+        }
+
+        let mut owned_books = Vec::new();
+        for inst in 1..=4 {
+            owned_books.push(OwnedBookInstance {
+                book_id: strong_kp.id.clone(),
+                instance_id: inst,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: vec![],
+                deck: vec![],
+                passives: vec![],
+                is_black_silence: false,
+            });
+        }
+        owned_books.push(OwnedBookInstance {
+            book_id: backup_kp.id.clone(),
+            instance_id: 5,
+            locked: false,
+            equipped_to_book_instance_id: -1,
+            donor_book_instance_ids: vec![],
+            deck: vec![],
+            passives: vec![],
+            is_black_silence: false,
+        });
+
+        let snap = SaveSnapshot {
+            version: String::new(),
+            chapter: 6,
+            opened_sephirah: vec![Sephirah::Malkuth],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: Vec::new(),
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: (1..=9).map(|i| (LorId::vanilla(9600 + i), 6)).collect(),
+            owned_books,
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([(
+                Sephirah::Malkuth,
+                FloorSaveState {
+                    sephirah: Sephirah::Malkuth,
+                    level: 6,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: (0..5)
+                        .map(|i| LibrarianSaveState {
+                            unit_index: i,
+                            name: format!("Lib{i}"),
+                            name_id: -1,
+                            book_instance_id: -1,
+                            default_deck: vec![],
+                        })
+                        .collect(),
+                },
+            )]),
+            story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
+        };
+
+        let cap4_stage = StageDef {
+            id: LorId::vanilla(50004),
+            name: "Thumb II Test".into(),
+            chapter: 6,
+            floor_num: 1,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![],
+                available_number: 4,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+
+        let res = optimize_floor_squad(&db, &snap, Sephirah::Malkuth, Playstyle::SmartAuto, Some(&cap4_stage), &[false; 5], false);
+        assert_eq!(res.optimal_squad.librarians.len(), 5);
+        for l in &res.optimal_squad.librarians[..4] {
+            assert!(!l.is_reserve);
+            assert_eq!(l.key_page_id, strong_kp.id, "Active slots must keep strongest Key Pages");
+            assert_eq!(l.deck.len(), 9);
+        }
+        let res_slot = &res.optimal_squad.librarians[4];
+        assert!(res_slot.is_reserve, "5th librarian on 4-unit stage must be marked reserve");
+        assert_eq!(res_slot.key_page_id, backup_kp.id, "Reserve must equip remaining unallocated Key Page");
+        assert_eq!(res_slot.deck.len(), 9, "Reserve must never be left naked");
+    }
+
+    #[test]
+    fn backup_floors_and_ensemble_locks_never_double_allocate() {
+        use ruina_core::{DiceBehaviour, StageWaveDef};
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+
+        let mut db = GameDatabase::default();
+        let mut kp = make_test_kp(250060, "Star Fixer", "Near", vec![], vec![], vec![]);
+        kp.hp = 100;
+        kp.bp = 55;
+        kp.speed_dice = 2;
+        db.key_pages.insert(kp.id.clone(), kp.clone());
+
+        for i in 1..=9 {
+            let mut c = make_test_card(9700 + i, &format!("C{i}"), 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+            c.dice = vec![DiceBehaviour {
+                btype: BehaviourType::Atk,
+                detail: BehaviourDetail::Slash,
+                min: 4,
+                max: 8,
+                script: String::new(),
+                desc: String::new(),
+                mechanics: CilMechanics::default(),
+            }];
+            db.combat_pages.insert(c.id.clone(), c);
+        }
+
+        let owned_books: Vec<_> = (1..=4)
+            .map(|inst| OwnedBookInstance {
+                book_id: kp.id.clone(),
+                instance_id: inst,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: vec![],
+                deck: vec![],
+                passives: vec![],
+                is_black_silence: false,
+            })
+            .collect();
+
+        let make_floor = |seph: Sephirah, lv: i32, b0: i32| {
+            (
+                seph,
+                FloorSaveState {
+                    sephirah: seph,
+                    level: lv,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: vec![LibrarianSaveState {
+                        unit_index: 0,
+                        name: "Patron".into(),
+                        name_id: -1,
+                        book_instance_id: b0,
+                        default_deck: vec![],
+                    }],
+                },
+            )
+        };
+
+        let snap = SaveSnapshot {
+            version: String::new(),
+            chapter: 7,
+            opened_sephirah: vec![Sephirah::Malkuth, Sephirah::Yesod, Sephirah::Hod],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: Vec::new(),
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: (1..=9).map(|i| (LorId::vanilla(9700 + i), 3)).collect(),
+            owned_books,
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([
+                make_floor(Sephirah::Malkuth, 6, 1), // locked by Ensemble clear below
+                make_floor(Sephirah::Yesod, 6, 2),
+                make_floor(Sephirah::Hod, 6, 3),
+            ]),
+            story_seen: Vec::new(),
+            blue_primary_active: true,
+            locked_ensemble_floors: vec![Sephirah::Malkuth],
+        };
+
+        let multi_stage = StageDef {
+            id: LorId::vanilla(60099),
+            name: "Multi Test".into(),
+            chapter: 7,
+            floor_num: 2,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![],
+                available_number: 1,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+
+        let backups = pick_backup_floors(&db, &snap, Sephirah::Yesod, Some(&multi_stage));
+        assert!(
+            !backups.contains(&Sephirah::Malkuth),
+            "Locked Ensemble floor Malkuth must not be picked as backup"
+        );
+        assert!(backups.contains(&Sephirah::Hod));
+        let primary = optimize_floor_squad(&db, &snap, Sephirah::Yesod, Playstyle::SmartAuto, Some(&multi_stage), &[false], false);
+        let backup_squads = optimize_backup_floor_squads(
+            &db,
+            &snap,
+            &primary.optimal_squad,
+            &[Sephirah::Hod],
+            Playstyle::SmartAuto,
+            Some(&multi_stage),
+            false,
+        );
+        assert_ne!(
+            primary.optimal_squad.librarians[0].key_page_instance_id, 1,
+            "Ensemble-locked book instance 1 on Malkuth must never be stolen"
+        );
+        assert_ne!(
+            backup_squads[0].librarians[0].key_page_instance_id,
+            primary.optimal_squad.librarians[0].key_page_instance_id,
+            "Backup floor must never steal Floor 1 Key Page"
+        );
+    }
+
+    #[test]
+    fn blunt_specialist_penalized_on_blunt_resist_and_charge_rejects_unbacked_smoke() {
+        use ruina_core::{DiceBehaviour, StageWaveDef};
+
+        let mut db = GameDatabase::default();
+        let blunt_passive = make_test_passive(
+            90001,
+            "Blunt Mastery",
+            "Blunt dice gain +2 Power.",
+            3,
+            CilMechanics {
+                blunt_power: 2.0,
+                ..CilMechanics::default()
+            },
+        );
+        let pierce_passive = make_test_passive(
+            90002,
+            "Pierce Mastery",
+            "Pierce dice gain +2 Power.",
+            3,
+            CilMechanics {
+                pierce_power: 2.0,
+                ..CilMechanics::default()
+            },
+        );
+        db.passives.insert(blunt_passive.id.clone(), blunt_passive);
+        db.passives.insert(pierce_passive.id.clone(), pierce_passive);
+
+        let blunt_kp = make_test_kp(250071, "Emma Style", "Near", vec![], vec![90001], vec![]);
+        let pierce_kp = make_test_kp(250072, "Allen Style", "Near", vec![], vec![90002], vec![]);
+        let mut enemy_kp = make_test_kp(150070, "Thumb Tank", "Near", vec![], vec![], vec![]);
+        enemy_kp.hp = 120;
+        enemy_kp.resists.blunt_hp = ResistLevel::Endure;
+        enemy_kp.resists.blunt_bp = ResistLevel::Endure;
+        db.enemy_key_pages.insert(enemy_kp.id.clone(), enemy_kp.clone());
+        db.enemy_units.insert(
+            LorId::vanilla(150070),
+            ruina_core::EnemyUnitDef {
+                id: LorId::vanilla(150070),
+                name: "Thumb Tank".into(),
+                book_id: enemy_kp.id.clone(),
+                deck_id: LorId::vanilla(150070),
+                drop_table: vec![],
+            },
+        );
+        let blunt_res_stage = StageDef {
+            id: LorId::vanilla(50094),
+            name: "Resist Blunt".into(),
+            chapter: 6,
+            floor_num: 1,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![LorId::vanilla(150070)],
+                available_number: 1,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+        let prof = build_target_profile(&db, Some(&blunt_res_stage));
+        let bias = FloorBias::default();
+        let s_blunt_kp = score_key_page(&db, &blunt_kp, &prof, &bias, Playstyle::SmartAuto, 0);
+        let s_pierce_kp = score_key_page(&db, &pierce_kp, &prof, &bias, Playstyle::SmartAuto, 0);
+        assert!(
+            s_pierce_kp > s_blunt_kp + 3.0,
+            "Pierce Key Page ({s_pierce_kp}) must outscore Blunt-specialist ({s_blunt_kp}) against Blunt-resistant enemies"
+        );
+
+        let charge_kp = make_test_kp(250039, "Nikolai's Page", "Near", vec![], vec![], vec![]);
+        let gear_smoke = make_test_card(
+            615005,
+            "Guidance of the Gears",
+            1,
+            CardRange::Near,
+            "smoke",
+            "[On Use] Gain 3 Smoke",
+            CilMechanics {
+                smoke_gain: 3.0,
+                draw_cards: 1.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let vapour = make_test_card(
+            615004,
+            "Vapour",
+            2,
+            CardRange::Near,
+            "powerup2byselfsmoke9",
+            "[On Use] At 9+ Smoke, spend Smoke for power",
+            CilMechanics {
+                power_bonus: 2.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let energy_conv = make_test_card(
+            506008,
+            "Energy Conversion",
+            1,
+            CardRange::Near,
+            "charge",
+            "[On Use] Gain Charge/Light",
+            CilMechanics {
+                charge_gain: 4.0,
+                light_gain: 2.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let mut fillers = Vec::new();
+        for i in 1..=5 {
+            let mut c = make_test_card(9800 + i, &format!("ChargeFill {i}"), 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+            c.dice = vec![DiceBehaviour {
+                btype: BehaviourType::Atk,
+                detail: BehaviourDetail::Slash,
+                min: 5,
+                max: 9,
+                script: String::new(),
+                desc: String::new(),
+                mechanics: CilMechanics::default(),
+            }];
+            fillers.push(c);
+        }
+        for c in [&gear_smoke, &vapour, &energy_conv] {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+        }
+        for c in &fillers {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+        }
+        let mut avail = HashMap::from([
+            (gear_smoke.id.clone(), 3),
+            (vapour.id.clone(), 3),
+            (energy_conv.id.clone(), 3),
+        ]);
+        for c in &fillers {
+            avail.insert(c.id.clone(), 3);
+        }
+        let deck = build_optimal_deck(
+            &db,
+            Some(&charge_kp),
+            &[],
+            &mut avail,
+            &prof,
+            &bias,
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        assert!(!deck.contains(&gear_smoke.id), "Charge KP must reject self-harmful Guidance of the Gears");
+        assert!(!deck.contains(&vapour.id), "Charge KP must reject Vapour without Puffy Brume");
+        assert!(deck.contains(&energy_conv.id), "Charge KP should draft Energy Conversion");
+    }
+
+    #[test]
+    fn real_floor_level_and_abno_outweigh_low_level_floor() {
+        use ruina_core::StageWaveDef;
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+
+        let mut db = GameDatabase::default();
+        for i in 1..=6 {
+            db.abno_cards.push(ruina_core::AbnormalityCardDef {
+                id: format!("Malkuth_{i}"),
+                sephirah: Sephirah::Malkuth,
+                abnormality: "TestAbno".into(),
+                name: format!("Malkuth Abno {i}"),
+                desc: "+1 Power".into(),
+                state: "Positive".into(),
+                emotion_level: i,
+                floor_level: i,
+                script: String::new(),
+                mechanics: CilMechanics::default(),
+            });
+            if i >= 2 {
+                db.ego_cards.push((Sephirah::Malkuth, LorId::vanilla(910000 + i)));
+            }
+        }
+        let mut snap = SaveSnapshot {
+            version: String::new(),
+            chapter: 6,
+            opened_sephirah: vec![Sephirah::Malkuth, Sephirah::Binah],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: Vec::new(),
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: HashMap::new(),
+            owned_books: Vec::new(),
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([
+                (
+                    Sephirah::Malkuth,
+                    FloorSaveState {
+                        sephirah: Sephirah::Malkuth,
+                        level: 6,
+                        progress: 0,
+                        mission_counts: HashMap::new(),
+                        units: (0..5)
+                            .map(|i| LibrarianSaveState {
+                                unit_index: i,
+                                name: format!("M{i}"),
+                                name_id: -1,
+                                book_instance_id: -1,
+                                default_deck: vec![],
+                            })
+                            .collect(),
+                    },
+                ),
+                (
+                    Sephirah::Binah,
+                    FloorSaveState {
+                        sephirah: Sephirah::Binah,
+                        level: 1,
+                        progress: 0,
+                        mission_counts: HashMap::new(),
+                        units: (0..4)
+                            .map(|i| LibrarianSaveState {
+                                unit_index: i,
+                                name: format!("B{i}"),
+                                name_id: -1,
+                                book_instance_id: -1,
+                                default_deck: vec![],
+                            })
+                            .collect(),
+                    },
+                ),
+            ]),
+            story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
+        };
+
+        let generic_sotc = StageDef {
+            id: LorId::vanilla(50002),
+            name: "Liu Sec 2 II".into(),
+            chapter: 6,
+            floor_num: 1,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![],
+                available_number: 5,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+        let rec = select_best_floor(&db, &snap, Some(&generic_sotc));
+        assert_eq!(rec.floor, Sephirah::Malkuth, "Lv6 realized Malkuth must beat Lv1 Binah");
+        snap.opened_sephirah.push(Sephirah::Yesod);
+    }
+
+    #[test]
+    fn charge_rcorp_enforces_generator_to_spender_ratio() {
+        let mut db = GameDatabase::default();
+        let charge_gen = make_test_card(
+            607001,
+            "Charge Gen",
+            1,
+            CardRange::Near,
+            "warpCharge4",
+            "[On Use] Gain 4 Charge",
+            CilMechanics {
+                charge_gain: 4.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let energy_conv = make_test_card(
+            607010,
+            "Energy Conversion",
+            1,
+            CardRange::Near,
+            "chargeEnergy",
+            "[On Use] Spend 5 Charge; Restore 3 Light",
+            CilMechanics {
+                charge_spend: 5.0,
+                light_gain: 3.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let disposal = make_test_card(
+            607011,
+            "Disposal",
+            4,
+            CardRange::Near,
+            "warpSkill",
+            "[On Use] Spend 10 Charge for massive power",
+            CilMechanics {
+                charge_spend: 10.0,
+                power_bonus: 6.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let leap = make_test_card(
+            607012,
+            "Leap",
+            2,
+            CardRange::Near,
+            "drawCardWarp",
+            "[On Use] Spend 5 Charge; Draw 2 pages",
+            CilMechanics {
+                charge_spend: 5.0,
+                draw_cards: 2.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        for c in [&charge_gen, &energy_conv, &disposal, &leap] {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+        }
+        for i in 1..=6 {
+            let f = make_test_card(
+                7000 + i,
+                &format!("Solid Filler {i}"),
+                1,
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics::default(),
+                vec![],
+            );
+            db.combat_pages.insert(f.id.clone(), f);
+        }
+        let start_passive = make_test_passive(
+            250099,
+            "Bioelectricity",
+            "Max Charge +10; at the start of Act gain nothing, spend Charge for +1 Power",
+            2,
+            CilMechanics::default(),
+        );
+        db.passives.insert(start_passive.id.clone(), start_passive);
+        let rudolph_kp = make_test_kp(
+            250035,
+            "Rudolph's Page",
+            "Near",
+            vec!["RCorp"],
+            vec![250099],
+            vec![],
+        );
+        db.key_pages.insert(rudolph_kp.id.clone(), rudolph_kp.clone());
+
+        // Case A: 1 gen x1, 3 spenders x3, plenty of filler -> 0 spenders allowed
+        let mut avail_low = HashMap::from([
+            (charge_gen.id.clone(), 1),
+            (energy_conv.id.clone(), 3),
+            (disposal.id.clone(), 3),
+            (leap.id.clone(), 3),
+            (LorId::vanilla(7001), 3),
+            (LorId::vanilla(7002), 3),
+            (LorId::vanilla(7003), 3),
+            (LorId::vanilla(7004), 3),
+        ]);
+        let deck_low = build_optimal_deck(
+            &db,
+            Some(&rudolph_kp),
+            &[],
+            &mut avail_low,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        let (gens_low, spenders_low, _) = deck_resource_summary(&db, Some(&rudolph_kp), &[], &deck_low);
+        assert_eq!(spenders_low, 0, "1 gen must block all Charge spenders, got {gens_low}g/{spenders_low}s");
+        assert!(deck_coherence_issues(&db, Some(&rudolph_kp), &[], &deck_low).is_empty());
+
+        // Case B: 4+ gens -> spenders <= 2 and gens >= 2 * spenders
+        let mut gen2 = charge_gen.clone();
+        gen2.id = LorId::vanilla(607002);
+        gen2.name = "Charge Gen B".into();
+        db.combat_pages.insert(gen2.id.clone(), gen2.clone());
+        let mut avail_high = HashMap::from([
+            (charge_gen.id.clone(), 3),
+            (gen2.id.clone(), 3),
+            (energy_conv.id.clone(), 3),
+            (disposal.id.clone(), 3),
+            (leap.id.clone(), 3),
+            (LorId::vanilla(7001), 3),
+            (LorId::vanilla(7002), 3),
+        ]);
+        let deck_high = build_optimal_deck(
+            &db,
+            Some(&rudolph_kp),
+            &[],
+            &mut avail_high,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        let (gens_hi, spenders_hi, _) = deck_resource_summary(&db, Some(&rudolph_kp), &[], &deck_high);
+        assert!(spenders_hi <= 2, "Expected <= 2 spenders, got {spenders_hi}");
+        assert!(
+            gens_hi >= 2 * spenders_hi,
+            "Expected gens >= 2 * spenders, got {gens_hi}g/{spenders_hi}s"
+        );
+        assert!(deck_coherence_issues(&db, Some(&rudolph_kp), &[], &deck_high).is_empty());
+    }
+
+    #[test]
+    fn kalo_thumb_ammo_quota_over_melee_filler() {
+        let mut db = GameDatabase::default();
+        let ammo_p = make_test_passive(
+            260001,
+            "Ammunition Supply",
+            "Add 1 Ammunition page to hand",
+            3,
+            CilMechanics::default(),
+        );
+        db.passives.insert(ammo_p.id.clone(), ammo_p);
+        // Intentionally NO "Thumb" category to verify passive-based detection too
+        let kalo_kp = make_test_kp(260010, "Kalo Test", "Hybrid", vec![], vec![260001], vec![]);
+        let reload = make_test_card(
+            602010,
+            "Reload",
+            1,
+            CardRange::Near,
+            "addBullet1AndDraw",
+            "[On Use] Add 1 Ammunition to hand; Draw 1",
+            CilMechanics {
+                draw_cards: 1.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let shot = make_test_card(
+            602011,
+            "Shock Round",
+            1,
+            CardRange::Far,
+            "thumbBullet1",
+            "Ranged shot",
+            CilMechanics::default(),
+            vec![],
+        );
+        let strong_melee_a = make_test_card(
+            602020,
+            "Heavy Bonk A",
+            1,
+            CardRange::Near,
+            "",
+            "",
+            CilMechanics {
+                power_bonus: 3.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let strong_melee_b = make_test_card(
+            602021,
+            "Heavy Bonk B",
+            1,
+            CardRange::Near,
+            "",
+            "",
+            CilMechanics {
+                power_bonus: 3.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let strong_melee_c = make_test_card(
+            602022,
+            "Heavy Bonk C",
+            1,
+            CardRange::Near,
+            "",
+            "",
+            CilMechanics {
+                power_bonus: 3.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        for c in [&reload, &shot, &strong_melee_a, &strong_melee_b, &strong_melee_c] {
+            db.combat_pages.insert(c.id.clone(), c.clone());
+        }
+        let mut avail = HashMap::from([
+            (reload.id.clone(), 2),
+            (shot.id.clone(), 2),
+            (strong_melee_a.id.clone(), 3),
+            (strong_melee_b.id.clone(), 3),
+            (strong_melee_c.id.clone(), 3),
+        ]);
+        let deck = build_optimal_deck(
+            &db,
+            Some(&kalo_kp),
+            &[],
+            &mut avail,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        let (_, _, ammo_count) = deck_resource_summary(&db, Some(&kalo_kp), &[], &deck);
+        assert!(ammo_count >= 3, "Expected >= 3 ammo/ranged cards on Kalo, got {ammo_count}");
+    }
+
+    #[test]
+    fn ch1_sparse_save_produces_legal_deck_without_panic() {
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+        let mut db = GameDatabase::default();
+        for id in [101, 102, 103] {
+            let mut basic = make_test_card(
+                id,
+                &format!("Basic {id}"),
+                0,
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics::default(),
+                vec![],
+            );
+            basic.options.push("Basic".into());
+            basic.is_collectible = true;
+            db.combat_pages.insert(basic.id.clone(), basic);
+        }
+        let basic_kp = make_test_kp(1, "Patron Basic", "Near", vec![], vec![], vec![]);
+        db.key_pages.insert(basic_kp.id.clone(), basic_kp);
+        let owned_basics: HashMap<LorId, usize> =
+            [101, 102, 103].into_iter().map(|id| (LorId::vanilla(id), 3)).collect();
+
+        let snap = SaveSnapshot {
+            version: "1.0".into(),
+            chapter: 1,
+            opened_sephirah: vec![Sephirah::Keter],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: vec![],
+            owned_books: vec![],
+            unequipped_cards: owned_basics.clone(),
+            total_owned_cards: owned_basics,
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([(
+                Sephirah::Keter,
+                FloorSaveState {
+                    sephirah: Sephirah::Keter,
+                    level: 1,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: vec![LibrarianSaveState {
+                        unit_index: 0,
+                        name: "Roland".into(),
+                        name_id: -1,
+                        book_instance_id: -1,
+                        default_deck: vec![],
+                    }],
+                },
+            )]),
+            story_seen: vec![],
+            blue_primary_active: false,
+            locked_ensemble_floors: vec![],
+        };
+        let res = optimize_floor_squad(&db, &snap, Sephirah::Keter, Playstyle::SmartAuto, None, &[], false);
+        assert_eq!(res.optimal_squad.librarians.len(), 1);
+        assert!(res.optimal_squad.librarians[0].deck.len() <= 9);
+        let errs = ruina_core::validate_squad_inventory_for_chapter(
+            &res.optimal_squad.librarians,
+            &db,
+            &snap.total_owned_cards,
+            snap.chapter,
+        );
+        assert!(errs.is_empty(), "Unexpected legality errors: {errs:?}");
+    }
+
+    #[test]
+    fn modded_unknown_ids_do_not_panic() {
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+        let mut db = GameDatabase::default();
+        let kp = make_test_kp(10, "Vanilla KP", "Near", vec![], vec![], vec![]);
+        let card = make_test_card(100, "Vanilla Card", 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+        db.key_pages.insert(kp.id.clone(), kp.clone());
+        db.combat_pages.insert(card.id.clone(), card.clone());
+
+        let mod_book_id = LorId {
+            id: 999999,
+            package_id: "WorkshopMod".into(),
+        };
+        let mod_card_id = LorId {
+            id: 999999,
+            package_id: "WorkshopMod".into(),
+        };
+        let snap = SaveSnapshot {
+            version: "1.0".into(),
+            chapter: 5,
+            opened_sephirah: vec![Sephirah::Keter],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: vec![],
+            owned_books: vec![
+                OwnedBookInstance {
+                    book_id: mod_book_id.clone(),
+                    instance_id: 1,
+                    locked: false,
+                    equipped_to_book_instance_id: -1,
+                    donor_book_instance_ids: vec![],
+                    deck: vec![mod_card_id.clone()],
+                    passives: vec![],
+                    is_black_silence: false,
+                },
+                OwnedBookInstance {
+                    book_id: kp.id.clone(),
+                    instance_id: 2,
+                    locked: false,
+                    equipped_to_book_instance_id: -1,
+                    donor_book_instance_ids: vec![],
+                    deck: vec![],
+                    passives: vec![],
+                    is_black_silence: false,
+                },
+            ],
+            unequipped_cards: HashMap::from([(card.id.clone(), 3), (mod_card_id.clone(), 3)]),
+            total_owned_cards: HashMap::from([(card.id.clone(), 3), (mod_card_id.clone(), 3)]),
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([(
+                Sephirah::Keter,
+                FloorSaveState {
+                    sephirah: Sephirah::Keter,
+                    level: 1,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: vec![LibrarianSaveState {
+                        unit_index: 0,
+                        name: "Roland".into(),
+                        name_id: -1,
+                        book_instance_id: 1,
+                        default_deck: vec![mod_card_id],
+                    }],
+                },
+            )]),
+            story_seen: vec![],
+            blue_primary_active: false,
+            locked_ensemble_floors: vec![],
+        };
+        let res = optimize_floor_squad(&db, &snap, Sephirah::Keter, Playstyle::SmartAuto, None, &[], false);
+        for lib in &res.optimal_squad.librarians {
+            for cid in &lib.deck {
+                assert!(db.combat_pages.contains_key(cid), "Output deck leaked unknown card {cid:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn deck_coherence_issues_flags_unbacked_charge_and_self_immobilize() {
+        let mut db = GameDatabase::default();
+        let spender = make_test_card(
+            506001,
+            "Rip Space",
+            2,
+            CardRange::Near,
+            "warpSkill",
+            "Spend 10 Charge",
+            CilMechanics {
+                charge_spend: 10.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        let overcharge = make_test_card(
+            506004,
+            "Overcharge",
+            3,
+            CardRange::Near,
+            "warpOvercharge",
+            "Become Immobilized next Scene",
+            CilMechanics::default(),
+            vec![],
+        );
+        db.combat_pages.insert(spender.id.clone(), spender.clone());
+        db.combat_pages.insert(overcharge.id.clone(), overcharge.clone());
+        let plain_kp = make_test_kp(10, "Plain", "Near", vec![], vec![], vec![]);
+        let issues = deck_coherence_issues(&db, Some(&plain_kp), &[], &[spender.id, overcharge.id]);
+        assert!(issues.iter().any(|s| s.contains("Unbacked Charge")), "Expected Unbacked Charge, got {issues:?}");
+        assert!(issues.iter().any(|s| s.contains("Self-immobilize")), "Expected Self-immobilize, got {issues:?}");
+    }
+
+    #[test]
+    fn purple_tear_produces_four_distinct_legal_stance_decks() {
+        let mut db = GameDatabase::default();
+        let pt_kp = make_test_kp(250035, "The Purple Tear's Page", "Hybrid", vec![], vec![], vec![]);
+        db.key_pages.insert(pt_kp.id.clone(), pt_kp.clone());
+
+        let mut avail = HashMap::new();
+        // 4 distinct families (Slash, Pierce, Blunt, Guard/Block), 3 cards x 3 copies = 9 cards per stance
+        for i in 0..3 {
+            let mut s = make_test_card(700001 + i, "Slash Card", 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+            s.dice = vec![ruina_core::DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() }];
+            let mut p = make_test_card(700011 + i, "Pierce Card", 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+            p.dice = vec![ruina_core::DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Penetrate, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() }];
+            let mut b = make_test_card(700021 + i, "Blunt Card", 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+            b.dice = vec![ruina_core::DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Hit, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() }];
+            let mut g = make_test_card(700031 + i, "Guard Card", 1, CardRange::Near, "", "", CilMechanics::default(), vec![]);
+            g.dice = vec![ruina_core::DiceBehaviour { btype: BehaviourType::Def, detail: BehaviourDetail::Guard, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() }];
+            for c in [s, p, b, g] {
+                avail.insert(c.id.clone(), 3);
+                db.combat_pages.insert(c.id.clone(), c);
+            }
+        }
+
+        let target = build_target_profile(&db, None);
+        let bias = FloorBias {
+            slash_w: 1.0,
+            pierce_w: 1.0,
+            blunt_w: 1.0,
+            block_w: 1.0,
+            evade_w: 1.0,
+            ..FloorBias::default()
+        };
+        let (slash_deck, extra_decks) = build_purple_tear_stances(
+            &db,
+            Some(&pt_kp),
+            &[],
+            &mut avail,
+            &target,
+            &bias,
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+
+        assert_eq!(slash_deck.len(), 9, "Slash stance must have 9 cards");
+        assert_eq!(extra_decks.len(), 3, "Must generate 3 extra stances (Pierce/Blunt/Guard)");
+        for (idx, d) in extra_decks.iter().enumerate() {
+            assert_eq!(d.len(), 9, "Extra stance {} must have 9 cards", idx + 1);
+        }
+
+        // Verify shared global inventory pool is respected across all 4 stances combined (max 3 copies each).
+        let mut combined: HashMap<LorId, usize> = HashMap::new();
+        for cid in slash_deck.iter().chain(extra_decks.iter().flatten()) {
+            *combined.entry(cid.clone()).or_insert(0) += 1;
+        }
+        for (cid, cnt) in &combined {
+            assert!(*cnt <= 3, "Card {cid:?} exceeded shared copy limit with count {cnt}");
+        }
+        // Verify each stance is distinct.
+        assert_ne!(slash_deck, extra_decks[0]);
+        assert_ne!(extra_decks[0], extra_decks[1]);
+        assert_ne!(extra_decks[1], extra_decks[2]);
+    }
+
+    #[test]
+    fn red_mist_50009_locks_netzach_patron_and_equips_four_assistants() {
+        use ruina_core::{DiceBehaviour, StageWaveDef};
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+
+        let mut db = GameDatabase::default();
+        let mut weak_kp = make_test_kp(100, "Starter", "Near", vec![], vec![], vec![]);
+        weak_kp.hp = 40;
+        weak_kp.bp = 20;
+        weak_kp.speed_dice = 1;
+        db.key_pages.insert(weak_kp.id.clone(), weak_kp);
+
+        for i in 1..=4 {
+            let mut kp = make_test_kp(200 + i, &format!("TopKP{i}"), "Near", vec![], vec![], vec![]);
+            kp.hp = 110 - i;
+            kp.bp = 55;
+            kp.speed_dice = 2;
+            db.key_pages.insert(kp.id.clone(), kp);
+        }
+
+        // Populate 18 distinct common cards (3 copies each) so 4 assistants can all build legal 9-card decks.
+        let mut total_owned_cards = HashMap::new();
+        for cid in 1001..=1018 {
+            let mut c = make_test_card(
+                cid,
+                &format!("Card{cid}"),
+                1 + (cid % 2),
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics::default(),
+                vec![],
+            );
+            c.dice = vec![DiceBehaviour {
+                btype: BehaviourType::Atk,
+                detail: BehaviourDetail::Slash,
+                min: 4,
+                max: 8,
+                script: String::new(),
+                desc: String::new(),
+                mechanics: CilMechanics::default(),
+            }];
+            db.combat_pages.insert(c.id.clone(), c);
+            total_owned_cards.insert(LorId::vanilla(cid), 3);
+        }
+
+        let make_book = |inst: i32, id: i32| OwnedBookInstance {
+            book_id: LorId::vanilla(id),
+            instance_id: inst,
+            locked: false,
+            equipped_to_book_instance_id: -1,
+            donor_book_instance_ids: vec![],
+            deck: vec![],
+            passives: vec![],
+            is_black_silence: false,
+        };
+        let mut owned_books = vec![make_book(1, 100)]; // Netzach's existing weak book
+        for i in 1..=4 {
+            owned_books.push(make_book(10 + i, 200 + i));
+        }
+
+        let units: Vec<LibrarianSaveState> = (0..5)
+            .map(|i| LibrarianSaveState {
+                unit_index: i,
+                name: if i == 0 {
+                    "Netzach".into()
+                } else {
+                    format!("Asst{i}")
+                },
+                name_id: -1,
+                book_instance_id: if i == 0 { 1 } else { -1 },
+                default_deck: vec![],
+            })
+            .collect();
+        let snap = SaveSnapshot {
+            version: String::new(),
+            chapter: 5,
+            opened_sephirah: vec![Sephirah::Netzach],
+            cleared_stages: HashMap::new(), // 50009 NOT cleared
+            unlocked_stages: vec![LorId::vanilla(50009)],
+            unequipped_cards: HashMap::new(),
+            total_owned_cards,
+            owned_books,
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([(
+                Sephirah::Netzach,
+                FloorSaveState {
+                    sephirah: Sephirah::Netzach,
+                    level: 6,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units,
+                },
+            )]),
+            story_seen: vec![],
+            blue_primary_active: false,
+            locked_ensemble_floors: vec![],
+        };
+
+        let stage_50009 = StageDef {
+            id: LorId::vanilla(50009),
+            name: "The Red Mist".into(),
+            chapter: 5,
+            floor_num: 2,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![],
+                available_number: 5,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+
+        // 1. Deployable count excludes padlocked Slot 0 Netzach (4/5).
+        assert_eq!(deployable_librarians(&snap, Sephirah::Netzach, Some(&stage_50009)), 4);
+
+        // 2. Optimizer flags Netzach as locked, preserves his original KP, and equips all 4 assistants with TopKP1..4 + legal 9-card decks.
+        let opt = optimize_floor_squad(
+            &db,
+            &snap,
+            Sephirah::Netzach,
+            Playstyle::SmartAuto,
+            Some(&stage_50009),
+            &[],
+            false,
+        );
+        let netzach = &opt.optimal_squad.librarians[0];
+        assert!(netzach.is_locked, "Netzach (Slot 0) must be locked on 50009");
+        assert_eq!(netzach.key_page_instance_id, 1, "Locked Netzach must keep his original book");
+        assert!(netzach.deck.is_empty(), "Locked Netzach must not be assigned a new deck");
+
+        let active = opt.optimal_squad.active_only();
+        assert_eq!(active.librarians.len(), 4, "active_only() must exclude locked Netzach");
+        let mut seen_inst = HashSet::new();
+        for lib in &active.librarians {
+            assert!(!lib.is_locked);
+            assert!(
+                lib.key_page_id.id >= 201 && lib.key_page_id.id <= 204,
+                "Assistant must get TopKP, got {:?}",
+                lib.key_page_id
+            );
+            assert!(seen_inst.insert(lib.key_page_instance_id), "Duplicate KP instance across assistants");
+            assert_eq!(lib.deck.len(), 9, "Assistant {} must have a legal 9-card deck", lib.name);
+        }
+
+        // 3. Binah lock rules match vanilla UnitDataModel.IsLockUnit() + LibraryModel.IsBinahLockedInStage().
+        assert!(!stage_50009.is_unit_locked_in_battle_setting(Sephirah::Binah, 0, false));
+        let normal_stage = StageDef {
+            id: LorId::vanilla(50001),
+            ..stage_50009.clone()
+        };
+        assert!(normal_stage.is_unit_locked_in_battle_setting(Sephirah::Binah, 0, false));
+        assert!(!normal_stage.is_unit_locked_in_battle_setting(Sephirah::Binah, 0, true));
+
+        // 4. Black Silence (60002) & Keter Ensemble (70010) lock assistants, not Patron.
+        for sid in [60002, 70010] {
+            let stg = StageDef {
+                id: LorId::vanilla(sid),
+                ..stage_50009.clone()
+            };
+            assert!(!stg.is_unit_locked_in_battle_setting(Sephirah::Keter, 0, true));
+            assert!(stg.is_unit_locked_in_battle_setting(Sephirah::Keter, 1, true));
+        }
+    }
+
+    #[test]
+    fn red_mist_resistance_matching_and_floor_ordering() {
+        use ruina_core::{DiceBehaviour, EnemyUnitDef, ResistSet, StageWaveDef};
+        use ruina_save::{FloorSaveState, LibrarianSaveState};
+
+        let mut db = GameDatabase::default();
+        let mut kp_endured = make_test_kp(301, "SlashTank", "Near", vec![], vec![], vec![]);
+        kp_endured.hp = 90;
+        kp_endured.bp = 45;
+        kp_endured.speed_dice = 2;
+        kp_endured.speed_min = 2;
+        kp_endured.speed_max = 6;
+        kp_endured.resists = ResistSet {
+            slash_hp: ResistLevel::Endure,
+            pierce_hp: ResistLevel::Normal,
+            blunt_hp: ResistLevel::Normal,
+            slash_bp: ResistLevel::Endure,
+            pierce_bp: ResistLevel::Normal,
+            blunt_bp: ResistLevel::Normal,
+        };
+
+        let mut kp_weak = make_test_kp(302, "SlashVictim", "Near", vec![], vec![], vec![]);
+        kp_weak.hp = 90;
+        kp_weak.bp = 45;
+        kp_weak.speed_dice = 2;
+        kp_weak.speed_min = 2;
+        kp_weak.speed_max = 6;
+        kp_weak.resists = ResistSet {
+            slash_hp: ResistLevel::Weak,
+            pierce_hp: ResistLevel::Normal,
+            blunt_hp: ResistLevel::Normal,
+            slash_bp: ResistLevel::Weak,
+            pierce_bp: ResistLevel::Normal,
+            blunt_bp: ResistLevel::Normal,
+        };
+
+        let target = TargetProfile {
+            enemy_attack_pref: [0.85, 0.10, 0.05],
+            ..TargetProfile::default()
+        };
+        let bias = FloorBias::default();
+        let s_endured = score_key_page(&db, &kp_endured, &target, &bias, Playstyle::SmartAuto, 0);
+        let s_weak = score_key_page(&db, &kp_weak, &target, &bias, Playstyle::SmartAuto, 0);
+        assert!(
+            s_endured > s_weak + 40.0,
+            "Slash-Endured KP ({s_endured}) must decisively outrank Slash-Weak KP ({s_weak}) vs Slash-dominant boss"
+        );
+
+        // Verify deck-level enemy attack preference drives Slash dominance on 50009.
+        let mut slash_card = make_test_card(
+            607005,
+            "Level Slash",
+            2,
+            CardRange::Near,
+            "",
+            "",
+            CilMechanics::default(),
+            vec![],
+        );
+        slash_card.dice = vec![DiceBehaviour {
+            btype: BehaviourType::Atk,
+            detail: BehaviourDetail::Slash,
+            min: 4,
+            max: 8,
+            script: String::new(),
+            desc: String::new(),
+            mechanics: CilMechanics::default(),
+        }];
+        db.combat_pages.insert(LorId::vanilla(607005), slash_card);
+        db.enemy_decks
+            .insert(LorId::vanilla(1), vec![LorId::vanilla(607005)]);
+        db.enemy_units.insert(
+            LorId::vanilla(50009),
+            EnemyUnitDef {
+                id: LorId::vanilla(50009),
+                name: "The Red Mist".into(),
+                book_id: LorId::vanilla(250022),
+                deck_id: LorId::vanilla(1),
+                drop_table: vec![],
+            },
+        );
+        let stage_50009 = StageDef {
+            id: LorId::vanilla(50009),
+            name: "The Red Mist".into(),
+            chapter: 5,
+            floor_num: 2,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![LorId::vanilla(50009)],
+                available_number: 5,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+        let prof = build_target_profile(&db, Some(&stage_50009));
+        assert!(
+            prof.enemy_attack_pref[0] > 0.9,
+            "Red Mist profile must be Slash-dominant"
+        );
+
+        let make_floor = |seph: Sephirah, level: i32| {
+            let units = (0..5)
+                .map(|i| LibrarianSaveState {
+                    unit_index: i,
+                    name: format!("U{i}"),
+                    name_id: -1,
+                    book_instance_id: -1,
+                    default_deck: vec![],
+                })
+                .collect();
+            (
+                seph,
+                FloorSaveState {
+                    sephirah: seph,
+                    level,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units,
+                },
+            )
+        };
+        let snap = SaveSnapshot {
+            version: "1".into(),
+            chapter: 5,
+            opened_sephirah: vec![Sephirah::Netzach, Sephirah::Keter, Sephirah::Binah],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: vec![LorId::vanilla(50009)],
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: HashMap::new(),
+            owned_books: vec![],
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::from([
+                make_floor(Sephirah::Netzach, 6),
+                make_floor(Sephirah::Keter, 5),
+                make_floor(Sephirah::Binah, 3),
+            ]),
+            story_seen: vec![],
+            blue_primary_active: false,
+            locked_ensemble_floors: vec![],
+        };
+        let ranked = rank_unlocked_floors(&db, &snap, Some(&stage_50009));
+        assert_eq!(ranked[0].floor, Sephirah::Binah, "Binah must rank #1 on 50009");
+        assert_eq!(ranked[1].floor, Sephirah::Keter, "Keter must rank #2 on 50009");
+    }
+
+    #[test]
+    fn sword_of_volition_not_spammed_as_fake_zero_cost() {
+        let mut db = GameDatabase::default();
+        let volition = make_test_card(
+            611005,
+            "Sword of Volition",
+            0,
+            CardRange::Near,
+            "yanSword",
+            "[On Use] Cost equal to Max Light; restore Light equal to Max Light",
+            CilMechanics {
+                light_gain: 5.0,
+                power_bonus: 1.0,
+                ..CilMechanics::default()
+            },
+            vec![],
+        );
+        db.combat_pages.insert(volition.id.clone(), volition.clone());
+        let mut avail = HashMap::from([(volition.id.clone(), 3)]);
+        for i in 1..=6 {
+            let c = make_test_card(
+                8100 + i,
+                &format!("Solid Page {i}"),
+                if i <= 2 { 1 } else { 2 },
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics {
+                    light_gain: if i <= 2 { 2.0 } else { 0.0 },
+                    draw_cards: if (3..=4).contains(&i) { 1.0 } else { 0.0 },
+                    ..CilMechanics::default()
+                },
+                vec![],
+            );
+            avail.insert(c.id.clone(), 3);
+            db.combat_pages.insert(c.id.clone(), c);
+        }
+        let kp = make_test_kp(250026, "Carry", "Near", vec![], vec![], vec![]);
+        assert!(is_all_light_cost_card(&volition));
+        let deck = build_optimal_deck(
+            &db,
+            Some(&kp),
+            &[],
+            &mut avail,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        assert_eq!(deck.len(), 9);
+        assert!(
+            !deck.contains(&volition.id),
+            "Sword of Volition must not be drafted as fake 0-cost filler in SmartAuto: {deck:?}"
+        );
+    }
+
+    #[test]
+    fn ch6_passive_attribution_prioritizes_power_over_triple_sustain() {
+        let mut db = GameDatabase::default();
+        let kp = make_test_kp(250026, "Carry", "Near", vec![], vec![], vec![]);
+        db.key_pages.insert(kp.id.clone(), kp.clone());
+
+        let donors = vec![
+            (10, make_test_passive(240015, "Mind Hauler", "Recover 2 Stagger Resist on a successful attack", 2, CilMechanics { bp_heal: 2.0, ..CilMechanics::default() })),
+            (11, make_test_passive(240016, "Health Hauler", "Recover 2 HP on a successful attack", 2, CilMechanics { hp_heal: 2.0, ..CilMechanics::default() })),
+            (12, make_test_passive(250003, "Firm as a Great Mountain", "Recover 3 HP and 3 Stagger Resist", 3, CilMechanics { hp_heal: 3.0, bp_heal: 3.0, ..CilMechanics::default() })),
+            (13, make_test_passive(230018, "Battle Ready", "Draw 2 pages at the start of the Act", 2, CilMechanics { draw_cards: 2.0, ..CilMechanics::default() })),
+            (14, make_test_passive(250001, "Fervor", "Gain Strength at Emotion Level 3", 4, CilMechanics::default())),
+            (15, make_test_passive(240408, "Lion's Fist", "Blunt Dice Power +1", 4, CilMechanics { blunt_power: 1.0, ..CilMechanics::default() })),
+            (16, make_test_passive(240006, "Puppet Skeleton", "Blunt Dice Power +1", 4, CilMechanics { blunt_power: 1.0, ..CilMechanics::default() })),
+        ];
+        let mut owned_books = vec![OwnedBookInstance {
+            book_id: kp.id.clone(),
+            instance_id: 1,
+            locked: false,
+            equipped_to_book_instance_id: -1,
+            donor_book_instance_ids: vec![],
+            deck: vec![],
+            passives: vec![],
+            is_black_silence: false,
+        }];
+        for (inst, pd) in donors {
+            let dkp = make_test_kp(350000 + inst, &pd.name, "Near", vec![], vec![pd.id.id], vec![]);
+            db.passives.insert(pd.id.clone(), pd);
+            db.key_pages.insert(dkp.id.clone(), dkp.clone());
+            owned_books.push(OwnedBookInstance {
+                book_id: dkp.id.clone(),
+                instance_id: inst,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: vec![],
+                deck: vec![],
+                passives: vec![],
+                is_black_silence: false,
+            });
+        }
+        let mut locked = HashSet::from([1]);
+        let (_, picked, _) = pick_best_passives(
+            &db,
+            &kp,
+            6,
+            &owned_books,
+            &mut locked,
+            &FloorBias { blunt_w: 1.45, ..FloorBias::default() },
+            [1.0; 3],
+            Playstyle::SmartAuto,
+            3,
+            true,
+            false,
+            false,
+        );
+        let power_cnt = picked.iter().filter_map(|id| db.passives.get(id)).filter(|p| passive_is_power(p)).count();
+        let sustain_cnt = picked.iter().filter_map(|id| db.passives.get(id)).filter(|p| passive_is_pure_sustain(p)).count();
+        assert!(power_cnt >= 1, "Expected >= 1 offensive Power passive, got {picked:?}");
+        assert!(sustain_cnt <= 1, "Expected <= 1 pure sustain passive, got {picked:?}");
+    }
+
+    #[test]
+    fn ch6_charge_diminishing_returns_and_draw_floor() {
+        use ruina_core::DiceBehaviour;
+        let mut db = GameDatabase::default();
+        let kp = make_test_kp(250026, "Charge Carry", "Near", vec!["RCorp"], vec![], vec![]);
+        let mut avail = HashMap::new();
+        for i in 0..5 {
+            let mut g = make_test_card(
+                8200 + i,
+                &format!("Charge Gen {i}"),
+                1,
+                CardRange::Near,
+                "warpCharge3",
+                "[On Use] Gain 3 Charge",
+                CilMechanics { charge_gain: 3.0, ..CilMechanics::default() },
+                vec![],
+            );
+            g.dice = vec![DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min: 2, max: 6, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() }];
+            avail.insert(g.id.clone(), 3);
+            db.combat_pages.insert(g.id.clone(), g);
+        }
+        for i in 0..3 {
+            let mut strong = make_test_card(
+                8300 + i,
+                &format!("Strong Clasher {i}"),
+                2,
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics {
+                    light_gain: if i == 0 { 2.0 } else { 0.0 },
+                    draw_cards: if i >= 1 { 1.0 } else { 0.0 },
+                    ..CilMechanics::default()
+                },
+                vec![],
+            );
+            strong.dice = vec![
+                DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+                DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            ];
+            avail.insert(strong.id.clone(), 3);
+            db.combat_pages.insert(strong.id.clone(), strong);
+        }
+        let deck = build_optimal_deck(
+            &db,
+            Some(&kp),
+            &[],
+            &mut avail,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        let charge_gen_cards = deck.iter().filter(|id| db.combat_pages.get(*id).is_some_and(is_charge_generator_card)).count();
+        let draw_cards = deck.iter().filter(|id| db.combat_pages.get(*id).is_some_and(|c| c.effective_mechanics().draw_cards > 0.0)).count();
+        assert!(charge_gen_cards <= 3, "Charge generators must cap at <= 3 without spenders (got {charge_gen_cards})");
+        assert!(draw_cards >= 2, "Ch.6 deck must maintain draw >= 2 (got {draw_cards})");
+    }
+
+    #[test]
+    fn ch6_singleton_dual_candidate_activates_with_index_payoffs() {
+        use ruina_core::{validate_librarian_build, DiceBehaviour, LegalityIssue};
+        let mut db = GameDatabase::default();
+        let esther = make_test_kp(250015, "Esther's Page", "Near", vec!["Index"], vec![], vec![605001]);
+        db.key_pages.insert(esther.id.clone(), esther.clone());
+        let mut avail = HashMap::new();
+        let payoffs = [
+            (605002, "Will of the Prescript", 3, "highlander", 0.0, 3.0, 5, 9),
+            (605003, "Multislash", 2, "multislash", 1.0, 1.0, 4, 8),
+            (605004, "Unlock-I", 0, "unlock", 1.0, 1.0, 3, 7),
+            (605005, "Somber Procuration", 2, "highlander", 0.0, 0.0, 5, 10),
+        ];
+        for (id, name, cost, script, light, draw, min, max) in payoffs {
+            let mut c = make_test_card(
+                id,
+                name,
+                cost,
+                CardRange::Near,
+                script,
+                "[On Use] If Singleton, trigger bonus",
+                CilMechanics {
+                    singleton_check: true,
+                    light_gain: light,
+                    draw_cards: draw,
+                    ..CilMechanics::default()
+                },
+                vec![],
+            );
+            c.dice = vec![
+                DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min, max, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+                DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min, max, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            ];
+            avail.insert(c.id.clone(), 3);
+            db.combat_pages.insert(c.id.clone(), c);
+        }
+        for i in 0..6 {
+            let mut c = make_test_card(
+                8400 + i,
+                &format!("SotC Clasher {i}"),
+                if i < 2 { 1 } else { 2 },
+                CardRange::Near,
+                "",
+                "",
+                CilMechanics {
+                    light_gain: if i < 2 { 2.0 } else { 0.0 },
+                    draw_cards: if i == 2 { 1.0 } else { 0.0 },
+                    ..CilMechanics::default()
+                },
+                vec![],
+            );
+            c.dice = vec![
+                DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min: 5, max: 9, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+                DiceBehaviour { btype: BehaviourType::Atk, detail: BehaviourDetail::Slash, min: 4, max: 8, script: String::new(), desc: String::new(), mechanics: CilMechanics::default() },
+            ];
+            avail.insert(c.id.clone(), 3);
+            db.combat_pages.insert(c.id.clone(), c);
+        }
+        let deck = build_optimal_deck(
+            &db,
+            Some(&esther),
+            &[],
+            &mut avail,
+            &TargetProfile::default(),
+            &FloorBias::default(),
+            Playstyle::SmartAuto,
+            6,
+            false,
+        );
+        assert_eq!(deck.len(), 9);
+        let unique: HashSet<_> = deck.iter().collect();
+        assert_eq!(unique.len(), 9, "Singleton deck must have 0 duplicate cards: {deck:?}");
+        let singleton_cnt = deck.iter().filter(|id| db.combat_pages.get(*id).is_some_and(is_singleton_payoff_card)).count();
+        assert!(singleton_cnt >= 3, "Expected >= 3 Singleton payoffs on Esther, got {singleton_cnt}");
+        let lib = LibrarianBuild {
+            unit_index: 0,
+            name: "Esther".into(),
+            pinned: false,
+            is_reserve: false,
+            is_locked: false,
+            key_page_id: esther.id.clone(),
+            key_page_instance_id: 1,
+            attributed_donor_instances: vec![],
+            attributed_passive_ids: vec![],
+            attributed_passive_sources: vec![],
+            deck,
+            extra_decks: vec![],
+        };
+        let issues = validate_librarian_build(&lib, &db, Some(&esther));
+        assert!(
+            !issues.iter().any(|i| matches!(i, LegalityIssue::BrokenSingleton { .. })),
+            "Unexpected Singleton legality issues: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn pick_backup_floors_equips_all_valid_floors_for_teleport_boss() {
+        use ruina_core::{EnemyUnitDef, StageWaveDef};
+        use ruina_save::FloorSaveState;
+
+        let mut db = GameDatabase::default();
+        let kp = make_test_kp(250027, "Purple Tear", "Near", vec![], vec![250227], vec![]);
+        db.enemy_key_pages.insert(kp.id.clone(), kp.clone());
+        db.enemy_units.insert(
+            LorId::vanilla(5001201),
+            EnemyUnitDef {
+                id: LorId::vanilla(5001201),
+                name: "Iori".into(),
+                book_id: kp.id.clone(),
+                deck_id: LorId::vanilla(5001201),
+                drop_table: vec![],
+            },
+        );
+        let stage = StageDef {
+            id: LorId::vanilla(50012),
+            name: "The Purple Tear".into(),
+            chapter: 6,
+            floor_num: 3,
+            is_creature: false,
+            is_normal_invitation: false,
+            map_info: String::new(),
+            invitation_books: vec![],
+            invitation_value: None,
+            waves: vec![StageWaveDef {
+                units: vec![LorId::vanilla(5001201)],
+                available_number: 5,
+            }],
+            reward_books: vec![],
+            floor_only: vec![],
+            except_floor: vec![],
+            condition_stages: vec![],
+        };
+        let mut snap = SaveSnapshot {
+            version: "1".into(),
+            chapter: 6,
+            opened_sephirah: vec![
+                Sephirah::Keter,
+                Sephirah::Malkuth,
+                Sephirah::Yesod,
+                Sephirah::Hod,
+                Sephirah::Netzach,
+                Sephirah::Tiphereth,
+                Sephirah::Chesed,
+                Sephirah::Hokma,
+            ],
+            cleared_stages: HashMap::new(),
+            unlocked_stages: vec![],
+            unequipped_cards: HashMap::new(),
+            total_owned_cards: HashMap::new(),
+            owned_books: vec![],
+            unburned_drop_books: HashMap::new(),
+            drop_boxes: HashMap::new(),
+            floors: HashMap::new(),
+            story_seen: vec![],
+            blue_primary_active: false,
+            locked_ensemble_floors: vec![],
+        };
+        for &f in &snap.opened_sephirah.clone() {
+            snap.floors.insert(
+                f,
+                FloorSaveState {
+                    sephirah: f,
+                    level: 5,
+                    progress: 0,
+                    mission_counts: HashMap::new(),
+                    units: vec![],
+                },
+            );
+        }
+        let backups = pick_backup_floors(&db, &snap, Sephirah::Yesod, Some(&stage));
+        for expected in [Sephirah::Keter, Sephirah::Malkuth, Sephirah::Hod, Sephirah::Netzach, Sephirah::Tiphereth] {
+            assert!(backups.contains(&expected), "Expected teleport backup floor {expected:?} in {backups:?}");
+        }
+        assert!(!backups.contains(&Sephirah::Chesed), "Chesed is excluded by PassiveAbility_250227");
+        assert!(!backups.contains(&Sephirah::Hokma), "Hokma is excluded by PassiveAbility_250227");
+        assert!(!backups.contains(&Sephirah::Yesod), "Primary floor must not appear in backups");
+    }
+
+    #[test]
+    fn copy_deck_stage_allows_dual_hauler_sustain() {
+        let mut db = GameDatabase::default();
+        let kp = make_test_kp(250026, "Carry", "Near", vec![], vec![], vec![]);
+        db.key_pages.insert(kp.id.clone(), kp.clone());
+        let donors = vec![
+            (10, make_test_passive(240015, "Mind Hauler", "Recover 2 Stagger Resist on a successful attack", 2, CilMechanics { bp_heal: 2.0, ..CilMechanics::default() })),
+            (11, make_test_passive(240016, "Health Hauler", "Recover 2 HP on a successful attack", 2, CilMechanics { hp_heal: 2.0, ..CilMechanics::default() })),
+            (12, make_test_passive(250001, "Fervor", "Gain Strength at Emotion Level 3", 4, CilMechanics::default())),
+        ];
+        let mut owned_books = vec![OwnedBookInstance {
+            book_id: kp.id.clone(),
+            instance_id: 1,
+            locked: false,
+            equipped_to_book_instance_id: -1,
+            donor_book_instance_ids: vec![],
+            deck: vec![],
+            passives: vec![],
+            is_black_silence: false,
+        }];
+        for (inst, pd) in donors {
+            let dkp = make_test_kp(350000 + inst, &pd.name, "Near", vec![], vec![pd.id.id], vec![]);
+            db.passives.insert(pd.id.clone(), pd);
+            db.key_pages.insert(dkp.id.clone(), dkp.clone());
+            owned_books.push(OwnedBookInstance {
+                book_id: dkp.id.clone(),
+                instance_id: inst,
+                locked: false,
+                equipped_to_book_instance_id: -1,
+                donor_book_instance_ids: vec![],
+                deck: vec![],
+                passives: vec![],
+                is_black_silence: false,
+            });
+        }
+        let mut locked = HashSet::from([1]);
+        let (_, picked, _) = pick_best_passives(
+            &db,
+            &kp,
+            6,
+            &owned_books,
+            &mut locked,
+            &FloorBias::default(),
+            [1.0; 3],
+            Playstyle::SmartAuto,
+            4,
+            true,
+            false,
+            true,
+        );
+        let sustain_cnt = picked.iter().filter_map(|id| db.passives.get(id)).filter(|p| passive_is_pure_sustain(p)).count();
+        assert_eq!(sustain_cnt, 2, "Expected both Health+Mind Hauler on dual-sustain copy-deck fight, got {picked:?}");
     }
 }

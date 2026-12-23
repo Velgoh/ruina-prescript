@@ -92,6 +92,8 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: target_book.book_id.clone(),
                 key_page_instance_id: target_book.instance_id,
                 attributed_donor_instances: vec![d1_inst, d2_inst],
@@ -101,6 +103,7 @@ mod tests {
                     (d2_pid.clone(), d2_inst),
                 ],
                 deck: test_deck,
+                extra_decks: Vec::new(),
             }],
         };
         apply_squad_to_nrbf_root(&mut root_copy, &squad).expect("apply squad");
@@ -163,12 +166,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: target_book.book_id.clone(),
                 key_page_instance_id: target_book.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: vec![LorId::vanilla(999_888); 9],
+                extra_decks: Vec::new(),
             }],
         };
         let mut root_bad = save.root.clone();
@@ -181,6 +187,8 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: target_book.book_id.clone(),
                 key_page_instance_id: target_book.instance_id,
                 attributed_donor_instances: vec![d1_inst],
@@ -190,6 +198,7 @@ mod tests {
                     (d1_pid.clone(), d1_inst),
                 ],
                 deck: squad.librarians[0].deck.clone(),
+                extra_decks: Vec::new(),
             }],
         };
         let mut root_passives = save.root.clone();
@@ -213,12 +222,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: target_book.book_id.clone(),
                 key_page_instance_id: target_book.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: squad.librarians[0].deck.clone(),
+                extra_decks: Vec::new(),
             }],
         };
         apply_squad_to_nrbf_root(&mut root_passives, &cleared_squad).expect("clear passives");
@@ -263,12 +275,15 @@ mod tests {
                     unit_index: swap_unit.unit_index,
                     name: swap_unit.name.clone(),
                     pinned: false,
+                    is_reserve: false,
+                is_locked: false,
                     key_page_id: alt_book.book_id.clone(),
                     key_page_instance_id: alt_book.instance_id,
                     attributed_donor_instances: vec![],
                     attributed_passive_ids: vec![],
                     attributed_passive_sources: vec![],
                     deck: cur_book.deck.clone(),
+                extra_decks: Vec::new(),
                 }],
             };
             let mut root_swap = save.root.clone();
@@ -428,12 +443,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: target_book.book_id.clone(),
                 key_page_instance_id: target_book.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: test_deck,
+                extra_decks: Vec::new(),
             }],
         };
 
@@ -516,12 +534,15 @@ mod tests {
                 unit_index: idx,
                 name: format!("Tiph{idx}"),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: receivers[idx].book_id.clone(),
                 key_page_instance_id: receivers[idx].instance_id,
                 attributed_donor_instances: vec![donor.instance_id],
                 attributed_passive_ids: vec![pid.clone()],
                 attributed_passive_sources: vec![(pid, donor.instance_id)],
                 deck,
+                extra_decks: Vec::new(),
             });
         }
         let squad = FloorSquad {
@@ -595,12 +616,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: b1.book_id.clone(),
                 key_page_instance_id: b1.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: d1,
+                extra_decks: Vec::new(),
             }],
         };
         let m_squad = FloorSquad {
@@ -609,12 +633,15 @@ mod tests {
                 unit_index: 0,
                 name: "Malkuth".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: b2.book_id.clone(),
                 key_page_instance_id: b2.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: d2,
+                extra_decks: Vec::new(),
             }],
         };
 
@@ -630,12 +657,15 @@ mod tests {
                 unit_index: 0,
                 name: "Malkuth".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: b1.book_id.clone(),
                 key_page_instance_id: b1.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: vec![],
+                extra_decks: Vec::new(),
             }],
         };
         let dup_k = FloorSquad {
@@ -644,12 +674,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: b1.book_id.clone(),
                 key_page_instance_id: b1.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: vec![],
+                extra_decks: Vec::new(),
             }],
         };
         let mut root_dup = save.root.clone();
@@ -682,12 +715,15 @@ mod tests {
                 unit_index: 0,
                 name: "Malkuth".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: k_book.book_id.clone(),
                 key_page_instance_id: k_book.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: k_book.deck.clone(),
+                extra_decks: Vec::new(),
             }],
         };
 
@@ -750,12 +786,15 @@ mod tests {
                 unit_index: target_unit_idx,
                 name: target_name,
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: target_book.book_id.clone(),
                 key_page_instance_id: target_book.instance_id,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: target_book.deck.clone(),
+                extra_decks: Vec::new(),
             }],
         };
 
@@ -795,6 +834,8 @@ mod tests {
             drop_boxes: HashMap::new(),
             floors: HashMap::new(),
             story_seen: Vec::new(),
+            blue_primary_active: false,
+            locked_ensemble_floors: Vec::new(),
         };
         let mk_units = || {
             (0..5)

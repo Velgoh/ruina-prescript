@@ -502,6 +502,10 @@ impl CombatPage {
             .any(|o| o.eq_ignore_ascii_case("OnlyPage") || o.eq_ignore_ascii_case("Personal"))
     }
 
+    pub fn is_singleton_card(&self) -> bool {
+        self.effective_mechanics().singleton_check
+    }
+
     pub fn effective_mechanics(&self) -> CilMechanics {
         let mut m = self.mechanics.clone();
         for d in &self.dice {
@@ -581,6 +585,8 @@ pub struct EnemyUnitDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StageWaveDef {
     pub units: Vec<LorId>,
+    #[serde(default)]
+    pub available_number: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -596,6 +602,96 @@ pub struct StageDef {
     pub invitation_value: Option<(i32, i32)>,
     pub waves: Vec<StageWaveDef>,
     pub reward_books: Vec<LorId>,
+    #[serde(default)]
+    pub floor_only: Vec<Sephirah>,
+    #[serde(default)]
+    pub except_floor: Vec<Sephirah>,
+    #[serde(default)]
+    pub condition_stages: Vec<LorId>,
+}
+
+impl StageDef {
+    /// Maximum deployable librarians per wave if restricted (`AvailableUnit > 0`).
+    pub fn max_deployable_librarians(&self) -> Option<usize> {
+        self.waves
+            .iter()
+            .map(|w| w.available_number)
+            .filter(|&n| n > 0)
+            .max()
+            .map(|n| n as usize)
+    }
+
+    /// Floor-only restrictions from XML, plus known Ensemble floor-locked vanilla IDs.
+    pub fn effective_floor_only(&self) -> Vec<Sephirah> {
+        if !self.floor_only.is_empty() {
+            return self.floor_only.clone();
+        }
+        if self.id.is_vanilla() {
+            match self.id.id {
+                70001 => return vec![Sephirah::Malkuth],
+                70002 => return vec![Sephirah::Yesod],
+                70003 => return vec![Sephirah::Hod],
+                70004 => return vec![Sephirah::Netzach],
+                70005 => return vec![Sephirah::Tiphereth],
+                70006 => return vec![Sephirah::Gebura],
+                70007 => return vec![Sephirah::Chesed],
+                70008 => return vec![Sephirah::Binah],
+                70009 => return vec![Sephirah::Hokma],
+                70010 => return vec![Sephirah::Keter],
+                _ => {}
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn allows_floor(&self, seph: Sephirah) -> bool {
+        let only = self.effective_floor_only();
+        if !only.is_empty() && !only.contains(&seph) {
+            return false;
+        }
+        !self.except_floor.contains(&seph)
+    }
+
+    /// Mirrors vanilla `UnitDataModel.IsLockUnit()` + `LibraryModel.IsBinahLockedInStage()`
+    /// for `Begin Stageplay` (`UIPhase.BattleSetting`).
+    pub fn is_unit_locked_in_battle_setting(
+        &self,
+        seph: Sephirah,
+        unit_index: usize,
+        red_mist_cleared: bool,
+    ) -> bool {
+        let is_patron = unit_index == 0;
+        if is_patron && seph == Sephirah::Binah {
+            if self.id.is_vanilla() && self.id.id == 50009 {
+                return false;
+            }
+            if self.is_creature {
+                return self.id.is_vanilla() && matches!(self.id.id, 208001 | 208002);
+            }
+            return !red_mist_cleared;
+        }
+        if self.id.is_vanilla() {
+            if self.id.id == 50009
+                && is_patron
+                && matches!(
+                    seph,
+                    Sephirah::Malkuth
+                        | Sephirah::Yesod
+                        | Sephirah::Netzach
+                        | Sephirah::Hod
+                        | Sephirah::Tiphereth
+                        | Sephirah::Chesed
+                        | Sephirah::Hokma
+                )
+            {
+                return true;
+            }
+            if matches!(self.id.id, 60002 | 70010) {
+                return !is_patron;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -703,6 +799,10 @@ pub struct LibrarianBuild {
     pub unit_index: usize,
     pub name: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub is_reserve: bool,
+    #[serde(default)]
+    pub is_locked: bool,
     pub key_page_id: LorId,
     pub key_page_instance_id: i32,
     pub attributed_donor_instances: Vec<i32>,
@@ -710,10 +810,32 @@ pub struct LibrarianBuild {
     #[serde(default)]
     pub attributed_passive_sources: Vec<(LorId, i32)>,
     pub deck: Vec<LorId>,
+    #[serde(default)]
+    pub extra_decks: Vec<Vec<LorId>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FloorSquad {
     pub sephirah: Sephirah,
     pub librarians: Vec<LibrarianBuild>,
+}
+
+impl FloorSquad {
+    /// Returns a copy containing only active starting librarians (excluding reserve and locked slots).
+    pub fn active_only(&self) -> Self {
+        let active: Vec<LibrarianBuild> = self
+            .librarians
+            .iter()
+            .filter(|l| !l.is_reserve && !l.is_locked)
+            .cloned()
+            .collect();
+        Self {
+            sephirah: self.sephirah,
+            librarians: if active.is_empty() {
+                self.librarians.clone()
+            } else {
+                active
+            },
+        }
+    }
 }

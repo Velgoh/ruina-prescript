@@ -51,39 +51,56 @@ pub enum LegalityIssue {
     DuplicateKeyPageInstance {
         instance_id: i32,
     },
+    BrokenSingleton {
+        librarian: String,
+        singleton_card: String,
+        duplicate_card: String,
+    },
 }
 
-pub fn validate_librarian_build(
-    build: &LibrarianBuild,
+fn validate_deck_cards(
+    librarian: &str,
+    deck: &[LorId],
     db: &GameDatabase,
     key_page: Option<&KeyPage>,
-) -> Vec<LegalityIssue> {
-    let mut issues = Vec::new();
-    if build.deck.len() != 9 {
+    issues: &mut Vec<LegalityIssue>,
+) {
+    if deck.len() != 9 {
         issues.push(LegalityIssue::WrongDeckSize {
-            librarian: build.name.clone(),
-            count: build.deck.len(),
+            librarian: librarian.to_string(),
+            count: deck.len(),
         });
     }
 
     let mut counts: HashMap<&LorId, usize> = HashMap::new();
-    for cid in &build.deck {
+    for cid in deck {
         *counts.entry(cid).or_insert(0) += 1;
     }
+
+    let first_singleton: Option<&str> = deck
+        .iter()
+        .filter_map(|cid| db.combat_pages.get(cid))
+        .find(|c| c.is_singleton_card())
+        .map(|c| c.name.as_str());
+    let mut first_duplicate: Option<&str> = None;
 
     for (cid, count) in counts {
         let Some(card) = db.combat_pages.get(cid) else {
             issues.push(LegalityIssue::UnknownCard {
-                librarian: build.name.clone(),
+                librarian: librarian.to_string(),
                 card_id: cid.clone(),
             });
             continue;
         };
 
+        if count > 1 && first_duplicate.is_none() {
+            first_duplicate = Some(card.name.as_str());
+        }
+
         let max_allowed = card.rarity.max_deck_copies();
         if count > max_allowed {
             issues.push(LegalityIssue::TooManyCopies {
-                librarian: build.name.clone(),
+                librarian: librarian.to_string(),
                 card_name: card.name.clone(),
                 count,
                 max_allowed,
@@ -93,25 +110,46 @@ pub fn validate_librarian_build(
         if let Some(kp) = key_page {
             if card.range == CardRange::Far && !kp.allows_ranged() {
                 issues.push(LegalityIssue::RangeNotAllowed {
-                    librarian: build.name.clone(),
+                    librarian: librarian.to_string(),
                     card_name: card.name.clone(),
                     range: card.range,
                 });
             }
             if card.range == CardRange::Near && !kp.allows_melee() {
                 issues.push(LegalityIssue::RangeNotAllowed {
-                    librarian: build.name.clone(),
+                    librarian: librarian.to_string(),
                     card_name: card.name.clone(),
                     range: card.range,
                 });
             }
             if card.is_only_page() && !kp.only_cards.contains(&card.id.id) {
                 issues.push(LegalityIssue::ExclusiveCardMismatch {
-                    librarian: build.name.clone(),
+                    librarian: librarian.to_string(),
                     card_name: card.name.clone(),
                 });
             }
         }
+    }
+
+    if let (Some(sc), Some(dc)) = (first_singleton, first_duplicate) {
+        issues.push(LegalityIssue::BrokenSingleton {
+            librarian: librarian.to_string(),
+            singleton_card: sc.to_string(),
+            duplicate_card: dc.to_string(),
+        });
+    }
+}
+
+pub fn validate_librarian_build(
+    build: &LibrarianBuild,
+    db: &GameDatabase,
+    key_page: Option<&KeyPage>,
+) -> Vec<LegalityIssue> {
+    let mut issues = Vec::new();
+    validate_deck_cards(&build.name, &build.deck, db, key_page, &mut issues);
+    for (idx, extra) in build.extra_decks.iter().enumerate() {
+        let label = format!("{} (Stance {})", build.name, idx + 2);
+        validate_deck_cards(&label, extra, db, key_page, &mut issues);
     }
 
     if build.attributed_donor_instances.len() > 4 {
@@ -154,7 +192,7 @@ pub fn validate_librarian_build(
                 }
             }
         }
-        let cap = kp.passive_cost.max(0);
+        let cap = 12;
         if used_cost > cap {
             issues.push(LegalityIssue::PassiveCostExceeded {
                 librarian: build.name.clone(),
@@ -221,7 +259,7 @@ pub fn validate_squad_inventory_for_chapter(
                 }
             }
         }
-        for c in &b.deck {
+        for c in b.deck.iter().chain(b.extra_decks.iter().flatten()) {
             *used_cards.entry(c.clone()).or_insert(0) += 1;
         }
     }
@@ -305,6 +343,8 @@ mod tests {
             unit_index: 0,
             name: "Roland".into(),
             pinned: false,
+            is_reserve: false,
+            is_locked: false,
             key_page_id: LorId::vanilla(10),
             key_page_instance_id: 1,
             attributed_donor_instances: vec![],
@@ -321,6 +361,7 @@ mod tests {
                 LorId::vanilla(2),
                 LorId::vanilla(2),
             ],
+            extra_decks: Vec::new(),
         };
         let mut owned = HashMap::new();
         owned.insert(LorId::vanilla(1), 1);
@@ -388,6 +429,105 @@ mod tests {
 
         kp.range_type = String::new();
         assert!(!kp.allows_ranged() && kp.allows_melee());
+    }
+
+    #[test]
+    fn detects_broken_singleton_when_duplicate_present() {
+        let mut db = GameDatabase::default();
+        let mut singleton_card = dummy_card(101, Rarity::Unique, CardRange::Near);
+        singleton_card.name = "Will of the Prescript".into();
+        singleton_card.mechanics.singleton_check = true;
+        db.combat_pages.insert(singleton_card.id.clone(), singleton_card);
+        for id in 102..=109 {
+            db.combat_pages
+                .insert(LorId::vanilla(id), dummy_card(id, Rarity::Common, CardRange::Near));
+        }
+        let build = LibrarianBuild {
+            unit_index: 0,
+            name: "Roland".into(),
+            pinned: false,
+            is_reserve: false,
+            is_locked: false,
+            key_page_id: LorId::vanilla(10),
+            key_page_instance_id: 1,
+            attributed_donor_instances: vec![],
+            attributed_passive_ids: vec![],
+            attributed_passive_sources: vec![],
+            deck: vec![
+                LorId::vanilla(101),
+                LorId::vanilla(102),
+                LorId::vanilla(102),
+                LorId::vanilla(103),
+                LorId::vanilla(104),
+                LorId::vanilla(105),
+                LorId::vanilla(106),
+                LorId::vanilla(107),
+                LorId::vanilla(108),
+            ],
+            extra_decks: Vec::new(),
+        };
+        let issues = validate_librarian_build(&build, &db, None);
+        assert!(
+            issues
+                .iter()
+                .any(|i| matches!(i, LegalityIssue::BrokenSingleton { .. })),
+            "Expected BrokenSingleton issue, got {:?}",
+            issues
+        );
+    }
+
+    #[test]
+    fn validates_purple_tear_extra_decks_and_shared_inventory() {
+        let mut db = GameDatabase::default();
+        for id in 201..=205 {
+            db.combat_pages.insert(
+                LorId::vanilla(id),
+                dummy_card(id, Rarity::Common, CardRange::Near),
+            );
+        }
+        let build = LibrarianBuild {
+            unit_index: 0,
+            name: "Iori".into(),
+            pinned: false,
+            is_reserve: false,
+            is_locked: false,
+            key_page_id: LorId::vanilla(250027),
+            key_page_instance_id: 1,
+            attributed_donor_instances: vec![],
+            attributed_passive_ids: vec![],
+            attributed_passive_sources: vec![],
+            deck: vec![
+                LorId::vanilla(201),
+                LorId::vanilla(201),
+                LorId::vanilla(201),
+                LorId::vanilla(202),
+                LorId::vanilla(202),
+                LorId::vanilla(202),
+                LorId::vanilla(203),
+                LorId::vanilla(203),
+                LorId::vanilla(203),
+            ],
+            extra_decks: vec![vec![
+                LorId::vanilla(201),
+                LorId::vanilla(204),
+                LorId::vanilla(204),
+                LorId::vanilla(204),
+                LorId::vanilla(205),
+                LorId::vanilla(205),
+                LorId::vanilla(205),
+            ]],
+        };
+        let mut owned = HashMap::new();
+        for id in 201..=205 {
+            owned.insert(LorId::vanilla(id), 3);
+        }
+        let issues = validate_squad_inventory(&[build], &db, &owned);
+        assert!(issues
+            .iter()
+            .any(|i| matches!(i, LegalityIssue::WrongDeckSize { count: 7, .. })));
+        assert!(issues
+            .iter()
+            .any(|i| matches!(i, LegalityIssue::InventoryShortage { needed: 4, owned: 3, .. })));
     }
 }
 

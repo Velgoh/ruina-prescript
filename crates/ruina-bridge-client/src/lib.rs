@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47291;
+pub const EXPECTED_BRIDGE_VERSION: &str = "0.2.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveUnitStatus {
@@ -26,6 +27,8 @@ pub struct LiveUnitStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveGameStatus {
     pub ok: bool,
+    #[serde(default)]
+    pub bridge_version: String,
     #[serde(default)]
     pub game_ready: bool,
     #[serde(default)]
@@ -46,6 +49,18 @@ pub struct LiveGameStatus {
     pub error: Option<String>,
 }
 
+impl LiveGameStatus {
+    pub fn is_bridge_version_compatible(&self) -> bool {
+        self.bridge_version == EXPECTED_BRIDGE_VERSION
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExtraDeckPayload {
+    card_ids: Vec<i32>,
+    card_pkgs: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct ApplyLibrarianPayload {
     unit_index: usize,
@@ -54,6 +69,8 @@ struct ApplyLibrarianPayload {
     passive_ids: Vec<i32>,
     card_ids: Vec<i32>,
     card_pkgs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extra_decks: Vec<ExtraDeckPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,30 +155,7 @@ impl BridgeClient {
         allow_borrow: bool,
         save_slot: i32,
     ) -> Result<usize> {
-        let payload = ApplySquadsPayload {
-            cmd: "apply_squads",
-            allow_borrow,
-            save_slot: save_slot.clamp(1, 3),
-            squads: squads
-                .iter()
-                .map(|sq| ApplyFloorPayload {
-                    sephirah: sq.sephirah.csharp_enum(),
-                    librarians: sq
-                        .librarians
-                        .iter()
-                        .map(|l| ApplyLibrarianPayload {
-                            unit_index: l.unit_index,
-                            key_page_instance_id: l.key_page_instance_id,
-                            donor_instances: l.attributed_donor_instances.clone(),
-                            passive_ids: l.attributed_passive_ids.iter().map(|p| p.id).collect(),
-                            card_ids: l.deck.iter().map(|c| c.id).collect(),
-                            card_pkgs: l.deck.iter().map(|c| c.package_id.clone()).collect(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-        };
-        let line = serde_json::to_string(&payload)?;
+        let line = serialize_apply_squads_payload(squads, allow_borrow, save_slot)?;
         let raw = self.send_line(&line)?;
         let resp: ApplySquadResp = serde_json::from_str(raw.trim())?;
         if !resp.ok {
@@ -173,6 +167,46 @@ impl BridgeClient {
         }
         Ok(resp.applied)
     }
+}
+
+pub fn serialize_apply_squads_payload(
+    squads: &[FloorSquad],
+    allow_borrow: bool,
+    save_slot: i32,
+) -> Result<String> {
+    let payload = ApplySquadsPayload {
+        cmd: "apply_squads",
+        allow_borrow,
+        save_slot: save_slot.clamp(1, 3),
+        squads: squads
+            .iter()
+            .map(|sq| ApplyFloorPayload {
+                sephirah: sq.sephirah.csharp_enum(),
+                librarians: sq
+                    .librarians
+                    .iter()
+                    .filter(|l| !l.is_locked)
+                    .map(|l| ApplyLibrarianPayload {
+                        unit_index: l.unit_index,
+                        key_page_instance_id: l.key_page_instance_id,
+                        donor_instances: l.attributed_donor_instances.clone(),
+                        passive_ids: l.attributed_passive_ids.iter().map(|p| p.id).collect(),
+                        card_ids: l.deck.iter().map(|c| c.id).collect(),
+                        card_pkgs: l.deck.iter().map(|c| c.package_id.clone()).collect(),
+                        extra_decks: l
+                            .extra_decks
+                            .iter()
+                            .map(|d| ExtraDeckPayload {
+                                card_ids: d.iter().map(|c| c.id).collect(),
+                                card_pkgs: d.iter().map(|c| c.package_id.clone()).collect(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    Ok(serde_json::to_string(&payload)?)
 }
 
 pub fn bridge_mod_dir(game_dir: &Path) -> PathBuf {
@@ -360,12 +394,15 @@ mod tests {
                 unit_index: 0,
                 name: "Roland".into(),
                 pinned: false,
+                is_reserve: false,
+                is_locked: false,
                 key_page_id: LorId::vanilla(200002),
                 key_page_instance_id: 7,
                 attributed_donor_instances: vec![],
                 attributed_passive_ids: vec![],
                 attributed_passive_sources: vec![],
                 deck: vec![LorId::vanilla(100001); 9],
+                extra_decks: Vec::new(),
             }],
         };
         assert_eq!(client.apply_squad(&squad).unwrap(), 1);
@@ -385,5 +422,60 @@ mod tests {
         let found = locate_compiled_bridge_dir_for_exe(Some(&fake_exe)).expect("find bridge via workspace/");
         assert_eq!(found, bridge_dir);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_version_handshake_checks_expected_version() {
+        let ok_status = LiveGameStatus {
+            ok: true,
+            bridge_version: EXPECTED_BRIDGE_VERSION.to_string(),
+            ..Default::default()
+        };
+        assert!(ok_status.is_bridge_version_compatible());
+
+        let old_status = LiveGameStatus {
+            ok: true,
+            bridge_version: "0.1.0".to_string(),
+            ..Default::default()
+        };
+        assert!(!old_status.is_bridge_version_compatible());
+
+        let missing_status: LiveGameStatus =
+            serde_json::from_str(r#"{"ok":true}"#).expect("deserialize legacy status");
+        assert!(!missing_status.is_bridge_version_compatible());
+    }
+
+    #[test]
+    fn apply_squads_payload_serializes_extra_decks() {
+        let payload = ApplySquadsPayload {
+            cmd: "apply_squads",
+            allow_borrow: false,
+            save_slot: 1,
+            squads: vec![ApplyFloorPayload {
+                sephirah: 1,
+                librarians: vec![ApplyLibrarianPayload {
+                    unit_index: 0,
+                    key_page_instance_id: 99,
+                    donor_instances: vec![],
+                    passive_ids: vec![],
+                    card_ids: vec![1; 9],
+                    card_pkgs: vec![String::new(); 9],
+                    extra_decks: vec![
+                        ExtraDeckPayload { card_ids: vec![2; 9], card_pkgs: vec![String::new(); 9] },
+                        ExtraDeckPayload { card_ids: vec![3; 9], card_pkgs: vec![String::new(); 9] },
+                        ExtraDeckPayload { card_ids: vec![4; 9], card_pkgs: vec![String::new(); 9] },
+                    ],
+                }],
+            }],
+        };
+        let json = serde_json::to_string(&payload).expect("serialize payload");
+        let v: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        let extra = v["squads"][0]["librarians"][0]["extra_decks"]
+            .as_array()
+            .expect("extra_decks array present");
+        assert_eq!(extra.len(), 3);
+        assert_eq!(extra[0]["card_ids"].as_array().unwrap().len(), 9);
+        assert_eq!(extra[1]["card_ids"][0].as_i64(), Some(3));
+        assert_eq!(extra[2]["card_ids"][0].as_i64(), Some(4));
     }
 }

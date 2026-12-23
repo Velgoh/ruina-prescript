@@ -178,7 +178,7 @@ pub fn compute_game_fingerprint(data_dir: &Path, lang: &str) -> Result<String> {
             hasher.update(n.as_bytes());
         }
     }
-    Ok(format!("v6_{}_{:08x}", lang, hasher.finalize()))
+    Ok(format!("v7_{}_{:08x}", lang, hasher.finalize()))
 }
 
 pub fn load_or_extract_database(
