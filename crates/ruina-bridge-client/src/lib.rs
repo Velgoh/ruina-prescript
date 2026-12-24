@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47291;
-pub const EXPECTED_BRIDGE_VERSION: &str = "0.2.0";
+pub const EXPECTED_BRIDGE_VERSION: &str = "0.3.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveUnitStatus {
@@ -435,10 +435,17 @@ mod tests {
 
         let old_status = LiveGameStatus {
             ok: true,
-            bridge_version: "0.1.0".to_string(),
+            bridge_version: "0.2.0".to_string(),
             ..Default::default()
         };
         assert!(!old_status.is_bridge_version_compatible());
+
+        let legacy_status = LiveGameStatus {
+            ok: true,
+            bridge_version: "0.1.0".to_string(),
+            ..Default::default()
+        };
+        assert!(!legacy_status.is_bridge_version_compatible());
 
         let missing_status: LiveGameStatus =
             serde_json::from_str(r#"{"ok":true}"#).expect("deserialize legacy status");

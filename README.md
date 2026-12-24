@@ -10,7 +10,9 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 - **Real Game Data & Save Extraction:** Parses Unity `.assets` XMLs, `Assembly-CSharp.dll` CIL mechanics, and card/key-page thumbnails directly from your local *Library of Ruina* install with cached extraction under `%LOCALAPPDATA%\ruina-companion\cache`.
 - **Legal Chapter 1-7 Optimizer:** Assigns Key Pages, attributed passives, and 9-card decks across unlocked librarians while enforcing LoR's chapter passive cost caps (`0 / 6 / 8 / 10 / 12`), ranged/melee compatibility, `OnlyPage` rules, Thumb ammunition separation, Charge/Smoke generator requirements, locked Patrons (`Binah`, `The Black Silence`, `The Red Mist`), and *Purple Tear* extra stances (`deck2`..`deck4`).
+- **Gear Gap Advisor:** Chapter-clamped gear gap analysis highlights missing Key Pages and Combat Pages before tackling tough receptions or realizations.
 - **Auto Floor & Backup Floors:** Picks the strongest unlocked floor for the chosen reception and optionally equips backup floors strictly from remaining spare gear.
+- **Multi-Slot Saves & Dynamic Steam Path:** Supports `save_slot_1.dat` through `save_slot_3.dat` and discovers Steam libraries automatically via registry and `libraryfolders.vdf`.
 - **Book Burn & Strengthen Planners:** Keeps at least 1 copy of every unburned book plus any copies needed directly or transitively for uncleared receptions, floor missions, and Abnormalities, and highlights cleared receptions that still hold uncollected Key Pages or Combat Pages.
 - **Safe Save Write-Back:** Pure-Rust MS-NRBF reader/writer with card conservation checks, timestamped `.dat.bak` backups inside `ruina_companion_backups\`, and clean game close/relaunch handling.
 
@@ -20,13 +22,13 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 - Windows 10/11 (x64)
 - Steam installation of **Library of Ruina**
-- Existing save slot at `%USERPROFILE%\AppData\LocalLow\Project Moon\LibraryOfRuina\save_slot_1.dat`
+- Existing save slot at `%USERPROFILE%\AppData\LocalLow\Project Moon\LibraryOfRuina\save_slot_1.dat` (supports slots 1–3)
 
 ---
 
 ## Installation
 
-1. Download `ruina-prescript-v1.0.0-win64.zip` from [Releases](https://github.com/Velgoh/ruina-prescript/releases/latest).
+1. Download `RuinaCompanion-v0.3.0-win64.zip` from [Releases](https://github.com/Velgoh/ruina-prescript/releases/latest).
 2. Extract `RuinaCompanion.exe` to any folder (no installer required).
 3. Run `RuinaCompanion.exe`.
 
@@ -46,7 +48,15 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 `ruina-prescript` runs 100% standalone via disk save writes (`Apply & Launch Game`).
 
-If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `0.2.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
+If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `0.3.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
+
+---
+
+## Troubleshooting
+
+- **`MOD OUTDATED` badge:** Re-install `RuinaCompanionBridge-v0.3.0.zip` via `install.ps1` so both companion and bridge match version `0.3.0`.
+- **Game path not found:** Confirm *Library of Ruina* has been launched once via Steam so `libraryfolders.vdf` is populated.
+- **Logs:** Current session logs live at `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` and rotate at 2 MB to `autobattle.prev.log`.
 
 ---
 
