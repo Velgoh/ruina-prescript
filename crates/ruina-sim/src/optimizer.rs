@@ -591,12 +591,21 @@ fn rank_unlocked_floors(
                 0.0
             };
             let is_red_mist_stage = target_stage.is_some_and(|s| s.id.id == 50009);
+            let is_xiao_stage = target_stage.is_some_and(|s| s.id.id == 50013);
             let boss_counter_bonus = if is_red_mist_stage {
                 match f {
                     // Binah brings Degraded Pillar/Lock/Fairy/Shockwave directly countering Kali (50009).
-                    Sephirah::Binah => 260.0,
+                    Sephirah::Binah => 420.0,
                     // Keter keeps 5/5 unlocked deployables and strong generalist finisher value.
                     Sephirah::Keter => 60.0,
+                    _ => 0.0,
+                }
+            } else if is_xiao_stage {
+                match f {
+                    // Netzach team-wide HP/BP sustain counters Xiao's unavoidable Wave 2 Burn.
+                    Sephirah::Netzach => 140.0,
+                    // Yesod Blunt burst clears Wave 1 + early Wave 2 cleanly.
+                    Sephirah::Yesod => 60.0,
                     _ => 0.0,
                 }
             } else {
@@ -3142,7 +3151,7 @@ fn build_deck_candidate(
     let reserve_high_for_mass = usize::from(target.enemy_has_mass_attack);
 
     // Pass 1a: Seed Light-restore cards first so high-scoring Draw/beatdown pages can never starve Light regen
-    let want_light_cards = if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight) {
+    let want_light_cards = if speed_dice >= 3 {
         3usize
     } else if speed_dice >= 2 || target.long_fight {
         2usize
@@ -3164,7 +3173,7 @@ fn build_deck_candidate(
     let want_light_sum = if speed_dice >= 3 {
         3.5f32
     } else if speed_dice >= 2 && target.long_fight {
-        3.0f32
+        2.5f32
     } else if speed_dice >= 2 || target.long_fight {
         2.0f32
     } else {
@@ -3174,7 +3183,7 @@ fn build_deck_candidate(
 
     for tier in 0u8..=5 {
         let tier_light_cap = if tier == 0 {
-            max_light_cards.min(2)
+            if max_chapter >= 5 { 1 } else { max_light_cards.min(2) }
         } else {
             max_light_cards
         };
@@ -3273,7 +3282,58 @@ fn build_deck_candidate(
         }
     }
 
-    // Pass 1b: Seed Page-Draw setup pages second (prefer cost <= 2 first; dual Light+Draw from 1a already counts)
+    // Fallback: if Ch.5+ Light cap left us short after tier 3..5, allow a 2nd 0-cost unconditional Light card.
+    if max_chapter >= 5
+        && light_cards < want_light_cards
+        && light_sum < want_light_sum
+        && deck.len() < max_light_seed_slots
+    {
+        for (c, _) in &eligible {
+            if light_cards >= want_light_cards
+                || light_sum >= want_light_sum
+                || deck.len() >= max_light_seed_slots
+            {
+                break;
+            }
+            if is_all_light_cost_card(c) {
+                continue;
+            }
+            let m = c.effective_mechanics();
+            let conditional_light = is_charge_spender_card(c) || is_smoke_spender_card(c);
+            if !(c.cost == 0 && m.light_gain > 0.0 && !conditional_light) || is_regular_discard_card(c) {
+                continue;
+            }
+            let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies().min(2) };
+            while light_cards < want_light_cards
+                && light_sum < want_light_sum
+                && deck.len() < max_light_seed_slots
+                && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                && available_cards.get(&c.id).copied().unwrap_or(0) > 0
+                && try_take_guarded(
+                    c,
+                    &mut deck,
+                    &mut in_deck,
+                    available_cards,
+                    &mut light_sum,
+                    &mut draw_sum,
+                    &mut cost_sum,
+                    &mut econ_count,
+                    &mut high_cost_count,
+                    &mut four_cost_count,
+                    max_high_cost.saturating_sub(reserve_high_for_mass),
+                    max_four_cost,
+                    Some(max_cost_sum),
+                )
+            {
+                light_cards += 1;
+                if m.draw_cards > 0.0 || is_unlock_engine(c) {
+                    draw_cards_in_deck += 1;
+                }
+            }
+        }
+    }
+
+    // Pass 1b: Seed Page-Draw setup pages second (prefer multi-draw/dual Light+Draw engines first; dual Light+Draw from 1a already counts)
     let want_draw_cards = if speed_dice >= 3 {
         3usize
     } else if max_chapter >= 5 && speed_dice >= 2 {
@@ -3292,17 +3352,33 @@ fn build_deck_candidate(
     };
     let max_seed_total = if speed_dice <= 1 && max_chapter <= 2 {
         2usize
-    } else if speed_dice >= 3 {
+    } else if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
         5usize
     } else if speed_dice >= 2 {
         4usize
     } else {
         3usize
     }
-    .max((light_cards + want_draw_cards).min(6))
-    .min(if target.enemy_has_mass_attack && max_chapter < 5 { 5 } else { 6 });
+    .max(
+        (light_cards + want_draw_cards).min(
+            if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
+                5
+            } else {
+                4
+            },
+        ),
+    )
+    .min(
+        if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
+            5
+        } else {
+            4
+        },
+    );
 
-    for allow_high_draw in [false, true] {
+    for draw_pass in 0u8..=2 {
+        // 0: strong draw (draw>=2 or dual Light+Draw, cost<=2), 1: remaining cost<=2 draw, 2: cost>=3 draw
+        let allow_high_draw = draw_pass == 2;
         if (draw_cards_in_deck >= want_draw_cards && draw_sum >= want_draw_sum)
             || deck.len() >= max_seed_total
         {
@@ -3325,6 +3401,9 @@ fn build_deck_candidate(
             }
             let m = c.effective_mechanics();
             let gives_draw = m.draw_cards > 0.0 || is_unlock_engine(c);
+            if draw_pass == 0 && !(m.draw_cards >= 2.0 || (gives_draw && (m.light_gain > 0.0 || is_unlock_engine(c)))) {
+                continue;
+            }
             if !gives_draw
                 || is_regular_discard_card(c)
                 || (is_charge_spender_card(c)
@@ -6500,10 +6579,10 @@ mod tests {
             condition_stages: vec![],
         };
 
-        // 1. Deployable count excludes padlocked Slot 0 Netzach (4/5).
-        assert_eq!(deployable_librarians(&snap, Sephirah::Netzach, Some(&stage_50009)), 4);
+        // 1. Deployable count includes Slot 0 Netzach (5/5) so he is not stranded on default 30 HP Page #4.
+        assert_eq!(deployable_librarians(&snap, Sephirah::Netzach, Some(&stage_50009)), 5);
 
-        // 2. Optimizer flags Netzach as locked, preserves his original KP, and equips all 4 assistants with TopKP1..4 + legal 9-card decks.
+        // 2. Optimizer equips all 5 librarians on Netzach (including Slot 0) without locking Netzach.
         let opt = optimize_floor_squad(
             &db,
             &snap,
@@ -6514,22 +6593,23 @@ mod tests {
             false,
         );
         let netzach = &opt.optimal_squad.librarians[0];
-        assert!(netzach.is_locked, "Netzach (Slot 0) must be locked on 50009");
-        assert_eq!(netzach.key_page_instance_id, 1, "Locked Netzach must keep his original book");
-        assert!(netzach.deck.is_empty(), "Locked Netzach must not be assigned a new deck");
+        assert!(!netzach.is_locked, "Netzach (Slot 0) must be equippable on 50009");
+        assert!(
+            netzach.key_page_id.id >= 201 && netzach.key_page_id.id <= 204,
+            "Netzach (Slot 0) must upgrade off weak starter KP, got {:?}",
+            netzach.key_page_id
+        );
+        assert_eq!(netzach.deck.len(), 9, "Netzach (Slot 0) must have a legal 9-card deck");
 
         let active = opt.optimal_squad.active_only();
-        assert_eq!(active.librarians.len(), 4, "active_only() must exclude locked Netzach");
+        assert_eq!(active.librarians.len(), 5, "active_only() must include all 5 equipped librarians");
         let mut seen_inst = HashSet::new();
         for lib in &active.librarians {
             assert!(!lib.is_locked);
-            assert!(
-                lib.key_page_id.id >= 201 && lib.key_page_id.id <= 204,
-                "Assistant must get TopKP, got {:?}",
-                lib.key_page_id
-            );
-            assert!(seen_inst.insert(lib.key_page_instance_id), "Duplicate KP instance across assistants");
-            assert_eq!(lib.deck.len(), 9, "Assistant {} must have a legal 9-card deck", lib.name);
+            assert!(seen_inst.insert(lib.key_page_instance_id), "Duplicate KP instance across librarians");
+            if lib.key_page_id.id >= 201 && lib.key_page_id.id <= 204 {
+                assert_eq!(lib.deck.len(), 9, "Librarian {} must have a legal 9-card deck", lib.name);
+            }
         }
 
         // 3. Binah lock rules match vanilla UnitDataModel.IsLockUnit() + LibraryModel.IsBinahLockedInStage().

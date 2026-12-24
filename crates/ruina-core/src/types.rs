@@ -670,25 +670,8 @@ impl StageDef {
             }
             return !red_mist_cleared;
         }
-        if self.id.is_vanilla() {
-            if self.id.id == 50009
-                && is_patron
-                && matches!(
-                    seph,
-                    Sephirah::Malkuth
-                        | Sephirah::Yesod
-                        | Sephirah::Netzach
-                        | Sephirah::Hod
-                        | Sephirah::Tiphereth
-                        | Sephirah::Chesed
-                        | Sephirah::Hokma
-                )
-            {
-                return true;
-            }
-            if matches!(self.id.id, 60002 | 70010) {
-                return !is_patron;
-            }
+        if self.id.is_vanilla() && matches!(self.id.id, 60002 | 70010) {
+            return !is_patron;
         }
         false
     }
