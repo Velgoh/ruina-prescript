@@ -594,18 +594,20 @@ fn rank_unlocked_floors(
             let is_xiao_stage = target_stage.is_some_and(|s| s.id.id == 50013);
             let boss_counter_bonus = if is_red_mist_stage {
                 match f {
-                    // Binah brings Degraded Pillar/Lock/Fairy/Shockwave directly countering Kali (50009).
-                    Sephirah::Binah => 420.0,
-                    // Keter keeps 5/5 unlocked deployables and strong generalist finisher value.
-                    Sephirah::Keter => 60.0,
+                    // Keter leads at 5/5 deployables with top KPs to push Kali to/past EGO threshold.
+                    Sephirah::Keter => 560.0,
+                    // Binah finishes Kali's EGO phase with Degraded Pillar/Lock/Fairy/Shockwave.
+                    Sephirah::Binah => 480.0,
+                    // Netzach provides 3rd-floor sustain fallback.
+                    Sephirah::Netzach => 60.0,
                     _ => 0.0,
                 }
             } else if is_xiao_stage {
                 match f {
-                    // Netzach team-wide HP/BP sustain counters Xiao's unavoidable Wave 2 Burn.
-                    Sephirah::Netzach => 140.0,
-                    // Yesod Blunt burst clears Wave 1 + early Wave 2 cleanly.
-                    Sephirah::Yesod => 60.0,
+                    // Yesod Blunt burst clears Wave 1 at full HP and enters Wave 2 at E=5 with 4 speed dice.
+                    Sephirah::Yesod => 180.0,
+                    // Netzach team-wide HP/BP sustain backs up Xiao's Wave 2 Burn attrition.
+                    Sephirah::Netzach => 100.0,
                     _ => 0.0,
                 }
             } else {
@@ -3151,7 +3153,7 @@ fn build_deck_candidate(
     let reserve_high_for_mass = usize::from(target.enemy_has_mass_attack);
 
     // Pass 1a: Seed Light-restore cards first so high-scoring Draw/beatdown pages can never starve Light regen
-    let want_light_cards = if speed_dice >= 3 {
+    let want_light_cards = if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight) {
         3usize
     } else if speed_dice >= 2 || target.long_fight {
         2usize
@@ -3173,7 +3175,7 @@ fn build_deck_candidate(
     let want_light_sum = if speed_dice >= 3 {
         3.5f32
     } else if speed_dice >= 2 && target.long_fight {
-        2.5f32
+        3.0f32
     } else if speed_dice >= 2 || target.long_fight {
         2.0f32
     } else {
@@ -3183,7 +3185,7 @@ fn build_deck_candidate(
 
     for tier in 0u8..=5 {
         let tier_light_cap = if tier == 0 {
-            if max_chapter >= 5 { 1 } else { max_light_cards.min(2) }
+            max_light_cards.min(2)
         } else {
             max_light_cards
         };
@@ -3277,57 +3279,6 @@ fn build_deck_candidate(
                     && charge_spender_blocked(charge_gens_in_deck, charge_spenders_in_deck)
                 {
                     break;
-                }
-            }
-        }
-    }
-
-    // Fallback: if Ch.5+ Light cap left us short after tier 3..5, allow a 2nd 0-cost unconditional Light card.
-    if max_chapter >= 5
-        && light_cards < want_light_cards
-        && light_sum < want_light_sum
-        && deck.len() < max_light_seed_slots
-    {
-        for (c, _) in &eligible {
-            if light_cards >= want_light_cards
-                || light_sum >= want_light_sum
-                || deck.len() >= max_light_seed_slots
-            {
-                break;
-            }
-            if is_all_light_cost_card(c) {
-                continue;
-            }
-            let m = c.effective_mechanics();
-            let conditional_light = is_charge_spender_card(c) || is_smoke_spender_card(c);
-            if !(c.cost == 0 && m.light_gain > 0.0 && !conditional_light) || is_regular_discard_card(c) {
-                continue;
-            }
-            let max_c = if use_singleton { 1 } else { c.rarity.max_deck_copies().min(2) };
-            while light_cards < want_light_cards
-                && light_sum < want_light_sum
-                && deck.len() < max_light_seed_slots
-                && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
-                && available_cards.get(&c.id).copied().unwrap_or(0) > 0
-                && try_take_guarded(
-                    c,
-                    &mut deck,
-                    &mut in_deck,
-                    available_cards,
-                    &mut light_sum,
-                    &mut draw_sum,
-                    &mut cost_sum,
-                    &mut econ_count,
-                    &mut high_cost_count,
-                    &mut four_cost_count,
-                    max_high_cost.saturating_sub(reserve_high_for_mass),
-                    max_four_cost,
-                    Some(max_cost_sum),
-                )
-            {
-                light_cards += 1;
-                if m.draw_cards > 0.0 || is_unlock_engine(c) {
-                    draw_cards_in_deck += 1;
                 }
             }
         }
@@ -6780,8 +6731,9 @@ mod tests {
             locked_ensemble_floors: vec![],
         };
         let ranked = rank_unlocked_floors(&db, &snap, Some(&stage_50009));
-        assert_eq!(ranked[0].floor, Sephirah::Binah, "Binah must rank #1 on 50009");
-        assert_eq!(ranked[1].floor, Sephirah::Keter, "Keter must rank #2 on 50009");
+        assert_eq!(ranked[0].floor, Sephirah::Keter, "Keter must rank #1 on 50009");
+        assert_eq!(ranked[1].floor, Sephirah::Binah, "Binah must rank #2 on 50009");
+        assert_eq!(ranked[2].floor, Sephirah::Netzach, "Netzach must rank #3 on 50009");
     }
 
     #[test]
