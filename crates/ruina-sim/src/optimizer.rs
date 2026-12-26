@@ -144,7 +144,7 @@ pub fn build_current_squad_limited(
                 )
             } else {
                 (
-                    LorId::vanilla(10),
+                    LorId::vanilla(if idx == 0 { seph.csharp_enum() } else { 10 }),
                     -1,
                     Vec::new(),
                     Vec::new(),
@@ -278,11 +278,20 @@ pub fn optimize_floor_squad(
             if lib.is_reserve != reserve_tier || lib.pinned || locked_patrons[idx] || lib.is_locked {
                 continue;
             }
+            let prefer_red_mist = seph == Sephirah::Gebura && lib.unit_index == 0;
             if let Some((best_b, _, _)) = candidate_books
                 .iter()
                 .find(|(b, kp, _)| {
-                    !locked_instances.contains(&b.instance_id)
+                    prefer_red_mist
+                        && b.book_id.id == RED_MIST_BOOK_ID
+                        && !locked_instances.contains(&b.instance_id)
                         && can_unit_equip_key_page(kp, seph, lib.unit_index)
+                })
+                .or_else(|| {
+                    candidate_books.iter().find(|(b, kp, _)| {
+                        !locked_instances.contains(&b.instance_id)
+                            && can_unit_equip_key_page(kp, seph, lib.unit_index)
+                    })
                 })
             {
                 lib.key_page_id = best_b.book_id.clone();
@@ -592,6 +601,8 @@ fn rank_unlocked_floors(
             };
             let is_red_mist_stage = target_stage.is_some_and(|s| s.id.id == 50009);
             let is_xiao_stage = target_stage.is_some_and(|s| s.id.id == 50013);
+            let is_black_silence_stage = target_stage.is_some_and(|s| s.id.id == 60003);
+            let is_distorted_ensemble_stage = target_stage.is_some_and(|s| s.id.id == 60004);
             let boss_counter_bonus = if is_red_mist_stage {
                 match f {
                     // Keter leads at 5/5 deployables with top KPs to push Kali to/past EGO threshold.
@@ -605,9 +616,28 @@ fn rank_unlocked_floors(
             } else if is_xiao_stage {
                 match f {
                     // Yesod Blunt burst clears Wave 1 at full HP and enters Wave 2 at E=5 with 4 speed dice.
-                    Sephirah::Yesod => 180.0,
-                    // Netzach team-wide HP/BP sustain backs up Xiao's Wave 2 Burn attrition.
+                    Sephirah::Yesod => 480.0,
+                    // Binah Degraded Lock/Fairy/Pillar shreds Xiao Wave 2 without dying to BurnSpread on Yujin/Netzach.
+                    Sephirah::Binah => 360.0,
+                    // Netzach team-wide HP/BP sustain backs up as 3rd floor.
                     Sephirah::Netzach => 100.0,
+                    _ => 0.0,
+                }
+            } else if is_black_silence_stage {
+                match f {
+                    // Best 3 non-Keter endgame floors for The Black Silence.
+                    Sephirah::Yesod => 520.0,
+                    Sephirah::Binah => 480.0,
+                    Sephirah::Gebura => 420.0,
+                    _ => 0.0,
+                }
+            } else if is_distorted_ensemble_stage {
+                match f {
+                    Sephirah::Yesod => 520.0,
+                    Sephirah::Binah => 480.0,
+                    Sephirah::Gebura => 450.0,
+                    Sephirah::Chesed => 300.0,
+                    Sephirah::Hokma => 260.0,
                     _ => 0.0,
                 }
             } else {
@@ -915,11 +945,20 @@ pub fn optimize_backup_floor_squads(
                     }
                     continue;
                 }
+                let prefer_red_mist = backup_floor == Sephirah::Gebura && lib.unit_index == 0;
                 let Some((best_b, kp, _)) = candidate_books
                     .iter()
                     .find(|(b, kp, _)| {
-                        !locked_instances.contains(&b.instance_id)
+                        prefer_red_mist
+                            && b.book_id.id == RED_MIST_BOOK_ID
+                            && !locked_instances.contains(&b.instance_id)
                             && can_unit_equip_key_page(kp, backup_floor, lib.unit_index)
+                    })
+                    .or_else(|| {
+                        candidate_books.iter().find(|(b, kp, _)| {
+                            !locked_instances.contains(&b.instance_id)
+                                && can_unit_equip_key_page(kp, backup_floor, lib.unit_index)
+                        })
                     })
                     .copied()
                 else {
@@ -944,17 +983,34 @@ pub fn optimize_backup_floor_squads(
                     target.enemy_copies_player_deck,
                 );
                 let mut trial_cards = available_cards.clone();
-                let deck = build_optimal_deck(
-                    db,
-                    Some(kp),
-                    &passives,
-                    &mut trial_cards,
-                    &target,
-                    &floor_bias,
-                    mode,
-                    snap.chapter,
-                    theorycraft_all,
-                );
+                let (deck, extra_decks) = if is_purple_tear_key_page(Some(kp)) {
+                    build_purple_tear_stances(
+                        db,
+                        Some(kp),
+                        &passives,
+                        &mut trial_cards,
+                        &target,
+                        &floor_bias,
+                        mode,
+                        snap.chapter,
+                        theorycraft_all,
+                    )
+                } else {
+                    (
+                        build_optimal_deck(
+                            db,
+                            Some(kp),
+                            &passives,
+                            &mut trial_cards,
+                            &target,
+                            &floor_bias,
+                            mode,
+                            snap.chapter,
+                            theorycraft_all,
+                        ),
+                        Vec::new(),
+                    )
+                };
                 if deck.len() == 9 {
                     locked_instances = trial_locked;
                     available_cards = trial_cards;
@@ -964,6 +1020,7 @@ pub fn optimize_backup_floor_squads(
                     lib.attributed_passive_ids = passives;
                     lib.attributed_passive_sources = passive_sources;
                     lib.deck = deck;
+                    lib.extra_decks = extra_decks;
                     equipped_libs.push(lib);
                 }
             }
@@ -1727,6 +1784,10 @@ fn score_key_page(
         + ((kp.speed_min + kp.speed_max) as f32) * 1.5;
     if max_missing_hp_pct > 0.0 && target.long_fight {
         s -= 6.0 * (max_missing_hp_pct / 0.25);
+        // Prevent 67-HP Yujin from displacing healthier SotC/Impuritas Key Pages on long endgame/attrition fights.
+        if kp.id.id == 240001 || (max_missing_hp_pct >= 0.50 && eff_hp <= 75.0) {
+            s -= 75.0;
+        }
     }
 
     // HP & Stagger resistances against target enemy's damage profile (weights dominant types strongly)

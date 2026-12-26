@@ -28,7 +28,7 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 ## Installation
 
-1. Download `RuinaCompanion-v0.3.0-win64.zip` from [Releases](https://github.com/Velgoh/ruina-prescript/releases/latest).
+1. Download `RuinaCompanion-v1.0.0-win64.zip` from [Releases](https://github.com/Velgoh/ruina-prescript/releases/latest).
 2. Extract `RuinaCompanion.exe` to any folder (no installer required).
 3. Run `RuinaCompanion.exe`.
 
@@ -48,13 +48,13 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 `ruina-prescript` runs 100% standalone via disk save writes (`Apply & Launch Game`).
 
-If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `0.3.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
+If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `1.0.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
 
 ---
 
 ## Troubleshooting
 
-- **`MOD OUTDATED` badge:** Re-install `RuinaCompanionBridge-v0.3.0.zip` via `install.ps1` so both companion and bridge match version `0.3.0`.
+- **`MOD OUTDATED` badge:** Re-install `RuinaCompanionBridge-v1.0.0.zip` via `install.ps1` so both companion and bridge match version `1.0.0`.
 - **Game path not found:** Confirm *Library of Ruina* has been launched once via Steam so `libraryfolders.vdf` is populated.
 - **Logs:** Current session logs live at `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` and rotate at 2 MB to `autobattle.prev.log`.
 

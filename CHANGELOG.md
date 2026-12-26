@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0 (2026-12-26)
+
+- **Full-Game Coverage (Ch.1–Ch.7 & Endgame):** Expanded optimizer floor-counter scoring (`50009` Red Mist, `50013` Xiao, `60003` Black Silence, `60004` Distorted Reverberation Ensemble), preferred **The Red Mist** (`#250022`) on Gebura Slot 0, built full 4-stance **Purple Tear** (`#250035`) decks on backup floors, and avoided Yujin (`#240001`) on long multi-wave fights.
+- **Gear Gap Advisor & Chapter Clamping:** Refined `gear_gap` recommendations to stay strictly clamped to obtainable books up to the user's current save chapter.
+- **Version Sync (`1.0.0`):** Updated workspace package version and `EXPECTED_BRIDGE_VERSION` to `1.0.0` (paired with `RuinaCompanionBridge-v1.0.0.zip`); handshake tests accept `1.0.0` and reject legacy `0.3.0`/`0.2.0`/`0.1.0` builds.
+- **Real-Engine Verification:** Tested cleanly across Ch.4/5/6 Budget receptions (`30005`, `40001`, `50009` all `2/2 WON`), all 6 Ch.6 General Invitations (`12/12 WON`), standalone Abnormalities (`208002`, `208003`, `209002`, `207003`, `207004`), Tiphereth Realization (`205005`), Keter Realization (`210005`, `210006`, `210007`, `210008`), Hana (`60001`, `60002`), Ensemble (`70002`, `70005`, `70006`, `70007`, `70009`, `70010`), and The Head (`60007`), with read-only save safety verified byte-for-byte.
+
 ## v0.3.0 (2026-12-24)
 
 - **Gear Gap Advisor:** Chapter-clamped gear gap analysis highlighting missing Key Pages and Combat Pages before challenging hard receptions or realizations.
@@ -8,7 +15,7 @@
 - **Bridge Version Sync (`0.3.0`):** Updated workspace package version and `EXPECTED_BRIDGE_VERSION` to `0.3.0` (paired with `RuinaCompanionBridge-v0.3.0.zip`). Handshake tests reject legacy `0.1.0`/`0.2.0` builds so `MOD OUTDATED` only fires on real mismatches.
 - **Dynamic Steam Path & Diagnostics:** Automatic Steam library discovery and `autobattle.prev.log` rotation reference for bug reports.
 
-## v1.0.0 (2026-12-17)
+## v0.1.0 (2026-12-17)
 
 - Standalone Windows desktop companion (`RuinaCompanion.exe`) built in Rust with `eframe`/`egui`.
 - Reads local *Library of Ruina* Unity assets (`resources.assets`, `Assembly-CSharp.dll` CIL metadata, `card_art.pres`) and `save_slot_N.dat` MS-NRBF files.

@@ -160,6 +160,20 @@ pub fn resolve_key_page_sources(db: &GameDatabase, kp_id: &LorId) -> Vec<DropSou
             }
         }
     }
+    for s in db.stages.values() {
+        if s.id.is_vanilla()
+            && (70001..=70010).contains(&s.id.id)
+            && s.reward_books.contains(kp_id)
+        {
+            sources.push(DropSource {
+                book_id: kp_id.clone(),
+                book_name: format!("{} Reward", s.name),
+                stage_id: Some(s.id.clone()),
+                stage_name: s.name.clone(),
+                chapter: s.chapter,
+            });
+        }
+    }
     if sources.is_empty()
         && let Some(kp) = db.key_pages.get(kp_id)
         && kp.episode > 1
@@ -203,6 +217,20 @@ pub fn resolve_combat_page_sources(db: &GameDatabase, cp_id: &LorId) -> Vec<Drop
                     chapter: s.chapter,
                 });
             }
+        }
+    }
+    for s in db.stages.values() {
+        if s.id.is_vanilla()
+            && (70001..=70010).contains(&s.id.id)
+            && s.reward_books.contains(cp_id)
+        {
+            sources.push(DropSource {
+                book_id: cp_id.clone(),
+                book_name: format!("{} Reward", s.name),
+                stage_id: Some(s.id.clone()),
+                stage_name: s.name.clone(),
+                chapter: s.chapter,
+            });
         }
     }
     sources.sort_by_key(|src| (src.chapter, src.stage_id.as_ref().map_or(i32::MAX, |id| id.id)));

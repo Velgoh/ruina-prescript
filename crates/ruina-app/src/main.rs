@@ -83,6 +83,30 @@ fn elevate_snapshot_floor_level(snap: &SaveSnapshot, level: i32) -> SaveSnapshot
     out
 }
 
+fn ch7_progression_rank(stage_id: i32) -> Option<i32> {
+    match stage_id {
+        60001 => Some(1),
+        60002 => Some(2),
+        70001..=70004 => Some(3),
+        70005..=70007 => Some(4),
+        70008..=70010 => Some(5),
+        60003 => Some(6),
+        210005..=210009 => Some(7),
+        60004 => Some(8),
+        60007 => Some(9),
+        _ => None,
+    }
+}
+
+fn ensemble_layer_stages(layer: &str) -> Option<&'static [i32]> {
+    match layer.trim().to_ascii_lowercase().as_str() {
+        "asiyah" => Some(&[70001, 70002, 70003, 70004]),
+        "briah" => Some(&[70005, 70006, 70007]),
+        "atziluth" => Some(&[70008, 70009, 70010]),
+        _ => None,
+    }
+}
+
 fn stage_is_excluded_from_grant(db: &GameDatabase, src_sid: &LorId, target_stage_id: i32, grant_chapter: i32) -> bool {
     if src_sid.id == target_stage_id {
         return true;
@@ -93,6 +117,12 @@ fn stage_is_excluded_from_grant(db: &GameDatabase, src_sid: &LorId, target_stage
     let Some(src) = db.stages.get(src_sid) else {
         return false;
     };
+    if let (Some(src_rank), Some(tgt_rank)) = (ch7_progression_rank(src.id.id), ch7_progression_rank(target.id.id)) {
+        return src_rank >= tgt_rank;
+    }
+    if ch7_progression_rank(target.id.id).is_some() && !src.is_creature {
+        return src.chapter > grant_chapter;
+    }
     if src.is_creature {
         return false;
     }
@@ -125,7 +155,19 @@ fn grant_snapshot_to_chapter(
         if !is_excluded {
             continue;
         }
-        let mut drop_books: HashSet<LorId> = stg.reward_books.iter().cloned().collect();
+        let mut drop_books: HashSet<LorId> = HashSet::new();
+        for rid in &stg.reward_books {
+            if stg.id.is_vanilla() && (70001..=70010).contains(&stg.id.id) {
+                if db.key_pages.contains_key(rid) {
+                    excluded_kps.insert(rid.clone());
+                }
+                if db.combat_pages.contains_key(rid) {
+                    excluded_cps.insert(rid.clone());
+                }
+            } else {
+                drop_books.insert(rid.clone());
+            }
+        }
         for w in &stg.waves {
             for uid in &w.units {
                 if let Some(eu) = db.enemy_units.get(uid) {
@@ -360,6 +402,8 @@ fn main() -> Result<()> {
         let grant_chapter: Option<i32> = parse_opt("--bench-grant-chapter")
             .and_then(|s| s.parse::<i32>().ok())
             .filter(|&c| c > 0);
+        let ensemble_layer: Option<&str> = parse_opt("--bench-ensemble-layer")
+            .filter(|s| !s.is_empty());
         let budget_mode = args.iter().any(|a| a == "--bench-budget-mode");
 
         let game_dir = game_dir_opt.context("Could not locate Library of Ruina Steam install")?;
@@ -384,28 +428,86 @@ fn main() -> Result<()> {
             .stages
             .get(&LorId::vanilla(stage_id))
             .with_context(|| format!("Stage {stage_id} not found in extracted database"))?;
-        let rec = select_best_floor(&db, &active_snap, Some(stg));
-        let opt = optimize_floor_squad(
-            &db,
-            &active_snap,
-            rec.floor,
-            Playstyle::SmartAuto,
-            Some(stg),
-            &[],
-            false,
-        );
-        let backup_floors = pick_backup_floors(&db, &active_snap, rec.floor, Some(stg));
-        let backup_squads = optimize_backup_floor_squads(
-            &db,
-            &active_snap,
-            &opt.optimal_squad,
-            &backup_floors,
-            Playstyle::SmartAuto,
-            Some(stg),
-            false,
-        );
-        let mut squads = vec![opt.optimal_squad.clone()];
-        squads.extend(backup_squads);
+        let mut squads = if let Some(layer_name) = ensemble_layer
+            && let Some(layer_ids) = ensemble_layer_stages(layer_name)
+            && layer_ids.contains(&stage_id)
+        {
+            // Mutually non-overlapping Ensemble layer allocation (Key Pages, Donors, and Combat Pages).
+            let mut layer_snap = active_snap.clone();
+            let mut chosen_squads = Vec::new();
+            for &lid in layer_ids {
+                let Some(lstg) = db.stages.get(&LorId::vanilla(lid)) else {
+                    continue;
+                };
+                let lrec = select_best_floor(&db, &layer_snap, Some(lstg));
+                let lopt = optimize_floor_squad(
+                    &db,
+                    &layer_snap,
+                    lrec.floor,
+                    Playstyle::SmartAuto,
+                    Some(lstg),
+                    &[],
+                    false,
+                );
+                let sq = lopt.optimal_squad;
+                if lid == stage_id {
+                    chosen_squads.push(sq);
+                    break;
+                }
+                let mut used_insts: HashSet<i32> = HashSet::new();
+                for lib in &sq.librarians {
+                    if lib.key_page_instance_id > 0 {
+                        used_insts.insert(lib.key_page_instance_id);
+                    }
+                    for &d in &lib.attributed_donor_instances {
+                        if d > 0 {
+                            used_insts.insert(d);
+                        }
+                    }
+                    for cid in &lib.deck {
+                        if let Some(cnt) = layer_snap.total_owned_cards.get_mut(cid) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                }
+                layer_snap.owned_books.retain(|b| !used_insts.contains(&b.instance_id));
+            }
+            if chosen_squads.is_empty() {
+                let rec = select_best_floor(&db, &active_snap, Some(stg));
+                vec![optimize_floor_squad(&db, &active_snap, rec.floor, Playstyle::SmartAuto, Some(stg), &[], false).optimal_squad]
+            } else {
+                chosen_squads
+            }
+        } else {
+            let rec = select_best_floor(&db, &active_snap, Some(stg));
+            let opt = optimize_floor_squad(
+                &db,
+                &active_snap,
+                rec.floor,
+                Playstyle::SmartAuto,
+                Some(stg),
+                &[],
+                false,
+            );
+            let backup_floors = pick_backup_floors(&db, &active_snap, rec.floor, Some(stg));
+            let backup_squads = optimize_backup_floor_squads(
+                &db,
+                &active_snap,
+                &opt.optimal_squad,
+                &backup_floors,
+                Playstyle::SmartAuto,
+                Some(stg),
+                false,
+            );
+            let mut list = vec![opt.optimal_squad.clone()];
+            list.extend(backup_squads);
+            list
+        };
+        if stage_id == 60007 {
+            // Final Head battle uses fixed temporary Roland/Gebura/Binah books created by the game.
+            squads.truncate(1);
+        }
+        let primary_rec = select_best_floor(&db, &active_snap, Some(stg));
         let floor_order: Vec<i32> = squads.iter().map(|s| s.sephirah.csharp_enum()).collect();
 
         // Emit only the synthetic books & extra card copies actually referenced by generated squads.
@@ -476,8 +578,8 @@ fn main() -> Result<()> {
             let gg = analyze_gear_gap(
                 &db,
                 &active_snap,
-                &opt.optimal_squad,
-                rec.floor,
+                &squads[0],
+                primary_rec.floor,
                 Playstyle::SmartAuto,
                 stg,
                 &[],
@@ -505,6 +607,11 @@ fn main() -> Result<()> {
             ruina_bridge_client::serialize_apply_squads_payload(&squads, true, 1)?;
         std::fs::write(&payload_path, payload_line)?;
 
+        let bench_unlock_binah = grant_chapter.is_some_and(|gc| gc >= 6)
+            && stage_id >= 60001;
+        let bench_unlock_black_silence = grant_chapter.is_some_and(|gc| gc >= 7)
+            && ((70001..=70010).contains(&stage_id) || matches!(stage_id, 60003 | 60004 | 60007));
+
         let fwd = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
         let cfg_json = serde_json::json!({
             "stage_id": stage_id,
@@ -514,7 +621,10 @@ fn main() -> Result<()> {
             "run_timeout_sec": run_timeout_sec,
             "chapter_cap": chapter_cap,
             "bench_floor_level": floor_level.unwrap_or(0),
+            "bench_unlock_binah": bench_unlock_binah,
+            "bench_unlock_black_silence": bench_unlock_black_silence,
             "grant_chapter": grant_chapter,
+            "ensemble_layer": ensemble_layer,
             "budget_mode": budget_mode,
             "bench_grant_books": grant_books_json,
             "bench_grant_cards": grant_cards_json,

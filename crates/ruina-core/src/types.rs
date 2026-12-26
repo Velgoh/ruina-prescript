@@ -670,6 +670,12 @@ impl StageDef {
             }
             return !red_mist_cleared;
         }
+        if self.id.is_vanilla() && self.id.id == 60007 {
+            return true;
+        }
+        if self.id.is_vanilla() && (210005..=210009).contains(&self.id.id) && seph == Sephirah::Keter && is_patron {
+            return true;
+        }
         if self.id.is_vanilla() && matches!(self.id.id, 60002 | 70010) {
             return !is_patron;
         }
