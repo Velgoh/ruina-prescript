@@ -26,6 +26,7 @@ pub struct OptimizationResult {
 
 #[derive(Debug, Clone)]
 struct TargetProfile {
+    stage_id: Option<i32>,
     slash_mult: f32,
     pierce_mult: f32,
     blunt_mult: f32,
@@ -47,6 +48,7 @@ struct TargetProfile {
 impl Default for TargetProfile {
     fn default() -> Self {
         Self {
+            stage_id: None,
             slash_mult: 1.0,
             pierce_mult: 1.0,
             blunt_mult: 1.0,
@@ -268,6 +270,10 @@ pub fn optimize_floor_squad(
                 if !kp.can_equip || is_fixed_deck_kp(kp) {
                     return None;
                 }
+                if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004)) && b.book_id.id == 250024 {
+                    // Reserve Myo strictly as donor for Myongest attribution on Group A Realizations.
+                    return None;
+                }
                 let s = score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available);
                 Some((b, kp, s))
             })
@@ -279,6 +285,12 @@ pub fn optimize_floor_squad(
                 continue;
             }
             let prefer_red_mist = seph == Sephirah::Gebura && lib.unit_index == 0;
+            let prefer_purple_tear = (target.stage_id == Some(209004)
+                && seph == Sephirah::Hokma
+                && lib.unit_index == 0)
+                || (target.stage_id == Some(207005)
+                    && seph == Sephirah::Chesed
+                    && lib.unit_index == 0);
             if let Some((best_b, _, _)) = candidate_books
                 .iter()
                 .find(|(b, kp, _)| {
@@ -286,6 +298,14 @@ pub fn optimize_floor_squad(
                         && b.book_id.id == RED_MIST_BOOK_ID
                         && !locked_instances.contains(&b.instance_id)
                         && can_unit_equip_key_page(kp, seph, lib.unit_index)
+                })
+                .or_else(|| {
+                    candidate_books.iter().find(|(b, kp, _)| {
+                        prefer_purple_tear
+                            && b.book_id.id == 250035
+                            && !locked_instances.contains(&b.instance_id)
+                            && can_unit_equip_key_page(kp, seph, lib.unit_index)
+                    })
                 })
                 .or_else(|| {
                     candidate_books.iter().find(|(b, kp, _)| {
@@ -321,6 +341,7 @@ pub fn optimize_floor_squad(
                 target.long_fight,
                 discard_ready,
                 target.enemy_copies_player_deck,
+                target.stage_id,
             );
             lib.attributed_donor_instances = donors;
             lib.attributed_passive_ids = passives;
@@ -432,22 +453,32 @@ fn build_purple_tear_stances(
             ..base_bias.clone()
         },
     ];
-    let mut decks: Vec<Vec<LorId>> = stance_biases
-        .iter()
-        .map(|bias| {
-            build_optimal_deck(
-                db,
-                kp,
-                passive_ids,
-                available_cards,
-                target,
-                bias,
-                mode,
-                chapter,
-                theorycraft_all,
-            )
-        })
-        .collect();
+    let is_hokma_pt_guard =
+        matches!(target.stage_id, Some(208004 | 209004)) && kp.is_some_and(|k| k.id.id == 250035);
+    let is_binah_pt = target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250035);
+    let build_order: [usize; 4] = if is_binah_pt {
+        // Guard FIRST (Overcharge/Bi An/Sturdy for Lamp/Beak/BigEye), Blunt SECOND (Justitia/SmallBeak), Slash THIRD, Pierce FOURTH.
+        [3, 2, 0, 1]
+    } else if is_hokma_pt_guard {
+        // Build Guard Stance first so Blockma gets first pick of Overcharge, Bi An, Sturdy Defense, Energy Conversion.
+        [3, 0, 1, 2]
+    } else {
+        [0, 1, 2, 3]
+    };
+    let mut decks: Vec<Vec<LorId>> = vec![Vec::new(); 4];
+    for idx in build_order {
+        decks[idx] = build_optimal_deck(
+            db,
+            kp,
+            passive_ids,
+            available_cards,
+            target,
+            &stance_biases[idx],
+            mode,
+            chapter,
+            theorycraft_all,
+        );
+    }
     let slash_deck = decks.remove(0);
     (slash_deck, decks)
 }
@@ -981,6 +1012,7 @@ pub fn optimize_backup_floor_squads(
                     target.long_fight,
                     discard_ready,
                     target.enemy_copies_player_deck,
+                    target.stage_id,
                 );
                 let mut trial_cards = available_cards.clone();
                 let (deck, extra_decks) = if is_purple_tear_key_page(Some(kp)) {
@@ -1171,6 +1203,7 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
         || (stg.is_creature && (stg.chapter >= 4 || total_enemy_hp >= 180));
     if n == 0.0 {
         return TargetProfile {
+            stage_id: Some(stg.id.id),
             long_fight,
             enemy_has_mass_attack,
             enemy_mass_summation_threshold,
@@ -1192,6 +1225,7 @@ fn build_target_profile(db: &GameDatabase, stage: Option<&StageDef>) -> TargetPr
         (s_sum / n, p_sum / n, b_sum / n)
     };
     TargetProfile {
+        stage_id: Some(stg.id.id),
         slash_mult,
         pierce_mult,
         blunt_mult,
@@ -1886,6 +1920,79 @@ fn score_key_page(
         // Ranged exhaust pages can run dry on longer multi-wave/Boss fights unless backed by strong sustain
         s -= 2.5;
     }
+    if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004)) {
+        match kp.id.id {
+            250035 => s += if target.stage_id == Some(208004) { 280.0 } else { 150.0 }, // Purple Tear
+            250036 => s += if target.stage_id == Some(208004) { 250.0 } else { 145.0 }, // Xiao
+            250051 => s += if target.stage_id == Some(208004) { 230.0 } else { 115.0 }, // Yan (The Messenger)
+            250023 => s += if target.stage_id == Some(208004) { 210.0 } else { 110.0 }, // Nikolai
+            250026 if target.stage_id == Some(208004) => s -= 250.0, // Exclude Rudolph on 208004 so PT+Xiao+Yan+Nikolai fill all 4 slots
+            250015 if matches!(target.stage_id, Some(207005 | 209004)) => s += 70.0, // Esther
+            250024 if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004)) => s -= 500.0, // Keep Myo as Myongest donor
+            _ => {}
+        }
+    } else if matches!(target.stage_id, Some(70001 | 70002 | 70003 | 70004 | 70008)) {
+        match target.stage_id {
+            Some(70001) => match kp.id.id {
+                // Malkuth / Philip (Asiyah): reserve PT & Nikolai for Hod (70003), Red Mist/Myo for Yesod (70002)/donor.
+                250036 => s += 260.0, // Xiao (Burn/Power-null powerhouse)
+                250051 => s += 230.0, // Yan (The Messenger)
+                250002 => s += 190.0, // Lowell
+                250006 => s += 190.0, // Kalo (Speed II Thumb ranged)
+                260002 => s += 180.0, // Mirinae (team Strength buffer!)
+                255001 => s += 110.0, // Yae
+                250003 => s -= 150.0, // Avoid Speed-I Cecil
+                250023 => s -= 260.0, // Reserve Nikolai (+50% Mark & +1/+1 team Power) for Hod (70003) Greta!
+                250035 => s -= 260.0, // Save Purple Tear for Hod (70003)
+                250022 => s -= 400.0, // Save Red Mist
+                250024 => s -= 500.0, // Save Myo as donor
+                250026 => s -= 150.0, // Avoid Speed-I Rudolph on Malkuth
+                _ => {}
+            },
+            Some(70002) => match kp.id.id {
+                250023 | 250035 => s -= 500.0, // Reserve Nikolai & Purple Tear for Hod (70003) Greta!
+                _ => {}
+            },
+            Some(70003) => match kp.id.id {
+                // Hod / Greta (Asiyah): PT Guard + Nikolai (Mark +50% HP/BP dmg bypassing Resistance + Command + Disposal!).
+                250035 => s += 280.0, // Purple Tear
+                250023 => s += 260.0, // Nikolai (Mark +50% HP/BP dmg bypassing Resistance + Command +1/+1 Power + Disposal!)
+                250015 => s += 220.0, // Esther
+                260003 => s += 200.0, // Harold
+                250016 => s += 180.0, // Hubert
+                250017 => s += 170.0, // Gloria
+                250010 => s += 150.0, // Nemo
+                250024 => s -= 500.0, // Keep Myo as Myongest donor for PT
+                250019 => s -= 180.0, // Avoid generic Speed-I Liu Fixer
+                _ => {}
+            },
+            Some(70004) => {
+                // Netzach / Bremen (Asiyah): prioritize remaining Speed-III/II named pages over generic Liu Fixer.
+                if kp.speed_dice >= 2 {
+                    s += 90.0;
+                }
+                match kp.id.id {
+                    260001..=260004 => s += 200.0,
+                    250025 | 250026 | 250015 | 250016 | 250017 | 250023 => s += 180.0,
+                    250002 | 250006 | 250010 | 255001 => s += 140.0,
+                    250024 => s -= 500.0,
+                    250019 => s -= 200.0,
+                    _ => {}
+                }
+            }
+            Some(70008) => match kp.id.id {
+                // Binah / Elena & Vermilion Cross (Atziluth): proven Binah carry squad.
+                250035 => s += 280.0, // Purple Tear
+                250036 => s += 250.0, // Xiao
+                250051 => s += 230.0, // Yan
+                250023 => s += 210.0, // Nikolai
+                250024 => s -= 500.0, // Keep Myo as Myongest donor
+                250026 | 250006 | 255001 | 250002 => s -= 220.0,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
     s
 }
 
@@ -2301,11 +2408,16 @@ fn pick_best_passives(
     long_fight: bool,
     kp_has_discard: bool,
     allow_dual_sustain: bool,
+    stage_id: Option<i32>,
 ) -> (Vec<i32>, Vec<LorId>, Vec<(LorId, i32)>) {
     let effective_cap = max_passive_attribution_cost(chapter);
     if effective_cap <= 0 {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+
+    let is_group_a_realization = matches!(stage_id, Some(206005 | 207005 | 208004 | 209004));
+    let is_group_b_ensemble = matches!(stage_id, Some(70001 | 70002 | 70003 | 70004 | 70008));
+    let allow_dual_sustain = allow_dual_sustain || is_group_a_realization || is_group_b_ensemble;
 
     let kp_has_innate_power = kp
         .passives
@@ -2379,6 +2491,205 @@ fn pick_best_passives(
                 if allow_dual_sustain && is_sustain {
                     // Remnants copy decks without Key Page passives, so Hauler sustain dominates attrition fights.
                     val += 10.0;
+                }
+                if is_group_a_realization {
+                    let plow = pd.desc.to_ascii_lowercase();
+                    match stage_id {
+                        Some(206005) => {
+                            if kp.id.id == 250022 {
+                                match pd.id.id {
+                                    250024 => val += 220.0, // Myo's Prowess (Myongest)
+                                    240016 => val += 65.0,  // Health Hauler
+                                    240015 => val += 55.0,  // Mind Hauler
+                                    250001 => val += 45.0,  // Fervor
+                                    _ => {}
+                                }
+                            } else if pd.id.id == 240016 {
+                                val += 40.0;
+                            } else if pd.id.id == 240015 {
+                                val += 30.0;
+                            }
+                        }
+                        Some(207005) => {
+                            if kp.id.id == 250035 {
+                                match pd.id.id {
+                                    250322 => val += 260.0, // The Strongest (Myongest)
+                                    250024 => val += 260.0, // Myo's Prowess (Myongest)
+                                    240016 => val += 65.0,  // Health Hauler
+                                    240015 => val += 55.0,  // Mind Hauler
+                                    _ => {}
+                                }
+                            } else if pd.id.id == 240016 {
+                                val += 45.0;
+                            } else if pd.id.id == 240015 {
+                                val += 40.0;
+                            }
+                        }
+                        Some(208004) => {
+                            if matches!(pd.id.id, 255004 | 250026 | 256001 | 255001) {
+                                val -= 500.0; // Ban Madness, Rudolph's Survivor, Offensive Position, and useless Smoke Overflow on 208004
+                            } else if kp.id.id == 250035 {
+                                match pd.id.id {
+                                    250322 => val += 260.0, // The Strongest (Myongest on PT: Speed inf + +7 Power across Guard/Blunt/Pierce/Slash!)
+                                    250024 => val += 260.0, // Myo's Prowess (Myongest)
+                                    240016 => val += 65.0,  // Health Hauler
+                                    240015 => val += 55.0,  // Mind Hauler
+                                    241002 => val += 45.0,  // Liquified Flesh (+1 Block in Guard Stance)
+                                    _ => {}
+                                }
+                            } else if kp.id.id == 8 {
+                                match pd.id.id {
+                                    240003 => val += 170.0, // Respiration (+1 Light whenever ending round at 0 Light — fixes SmallBeak L=0 starvation!)
+                                    254001 => val += 145.0, // +1 Light when targeted one-sided
+                                    240016 => val += 85.0,  // Health Hauler
+                                    240015 => val += 75.0,  // Mind Hauler
+                                    250001 => val += 60.0,  // Fervor
+                                    240001 => val += 45.0,  // +2 Light on origin cost >= 4 (Degraded Shockwave)
+                                    _ => {}
+                                }
+                            } else {
+                                match pd.id.id {
+                                    240016 => val += 55.0,
+                                    240015 => val += 50.0,
+                                    250001 => val += 45.0,
+                                    240003 => val += 35.0,
+                                    254001 => val += 30.0,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(209004) => {
+                            if kp.id.id == 250035 {
+                                if pd.id.id == 250322 {
+                                    val += 260.0; // The Strongest (Myongest Speed inf)
+                                } else if pd.id.id == 250024 {
+                                    val += 260.0; // Myo's Prowess (Myongest +5 Power)
+                                } else if pd.id.id == 241002 {
+                                    val += 85.0; // Liquified Flesh (Blockma)
+                                } else if pd.mechanics.defense_power > 0.0
+                                    || pd.id.id == 220004
+                                    || plow.contains("defensive dice")
+                                {
+                                    val += 75.0; // Your Shield / defensive dice power
+                                } else if pd.id.id == 240016 {
+                                    val += 60.0;
+                                } else if pd.id.id == 240015 {
+                                    val += 55.0;
+                                }
+                            } else if pd.id.id == 240016 {
+                                val += 45.0;
+                            } else if pd.id.id == 240015 {
+                                val += 35.0;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if is_group_b_ensemble {
+                    match stage_id {
+                        Some(70001) => {
+                            // Reserve Myo's Prowess for Hod (70003) PT; ban dead Smoke/Rudolph/Vulnerable:3 (256001) passives; keep Haulers on Xiao/Yan (+Mind on Lowell).
+                            if matches!(pd.id.id, 250024 | 255004 | 250026 | 256001 | 255001) {
+                                val -= 500.0;
+                            } else if matches!(pd.id.id, 250210 | 250214 | 250004 | 252001) {
+                                val -= 120.0; // Reserve Index/Hana/ensemble donors so 70003 & 70004 payloads stay unchanged.
+                            } else if matches!(kp.id.id, 250036 | 250051) {
+                                match pd.id.id {
+                                    240016 => val += 80.0,
+                                    240015 => val += 65.0,
+                                    250001 => val += 60.0,
+                                    240003 => val += 40.0,
+                                    _ => {}
+                                }
+                            } else {
+                                if pd.id.id == 240016 || (pd.id.id == 240015 && kp.id.id != 250002) {
+                                    val -= 60.0;
+                                }
+                                match pd.id.id {
+                                    250001 => val += 60.0,
+                                    240003 => val += 45.0,
+                                    240308 => val += 40.0,
+                                    240127 => val += 38.0,
+                                    220007 => val += 35.0,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(70002) => {
+                            if matches!(pd.id.id, 250023 | 250223) {
+                                val -= 500.0; // Reserve Nikolai (277) donor for Hod (70003) Greta!
+                            }
+                        }
+                        Some(70003) => {
+                            if matches!(pd.id.id, 255004 | 250026 | 255001) {
+                                val -= 500.0;
+                            } else if kp.id.id == 250035 && pd.id.id == 250024 {
+                                val += 220.0; // Myo's Prowess on PT
+                            } else if kp.id.id == 250035 && pd.id.id == 240016 {
+                                val -= 120.0; // PT Guard takes ~0 HP dmg; reserve Health Hauler for Nikolai & Esther!
+                            }
+                            match pd.id.id {
+                                241202 => val += 105.0, // Corpse Cleanup (+20% MaxHP per Fresh Meat/unit death!)
+                                240016 => val += 95.0,  // Health Hauler
+                                220004 => val += 85.0,  // Your Shield (+1 Def Power)
+                                240015 => val += 80.0,  // Mind Hauler
+                                241002 => val += 75.0,  // Liquified Flesh (+1 Def Power)
+                                250001 => val += 70.0,  // Fervor
+                                221001 => val += 60.0,  // Keeping in Stride
+                                230118 => val += 55.0,  // Dark Cloud Blade
+                                250007 => val += 45.0,  // Grit (-1 dmg/BP taken)
+                                232001 => val += 45.0,  // +Bleed
+                                232002 => val += 35.0,  // Twist Wound (+Bleed)
+                                211003 => val += 10.0,  // Open Wound
+                                230021 => val += 10.0,  // Meow Meow~
+                                200010 => val += 5.0,   // Hook
+                                _ => {}
+                            }
+                        }
+                        Some(70004) => {
+                            if matches!(pd.id.id, 255004 | 250026 | 256001 | 255001) {
+                                val -= 500.0;
+                            }
+                            match pd.id.id {
+                                240016 => val += 75.0, // Health Hauler
+                                240015 => val += 65.0, // Mind Hauler
+                                250001 => val += 55.0, // Fervor
+                                240003 => val += 40.0, // Respiration
+                                _ => {}
+                            }
+                        }
+                        Some(70008) => {
+                            if matches!(pd.id.id, 255004 | 250026 | 256001 | 255001) {
+                                val -= 500.0;
+                            } else if kp.id.id == 250035 {
+                                match pd.id.id {
+                                    250322 => val += 260.0, // The Strongest (Myongest PT)
+                                    250024 => val += 260.0, // Myo's Prowess
+                                    240016 => val += 65.0,
+                                    240015 => val += 55.0,
+                                    241002 => val += 45.0,
+                                    _ => {}
+                                }
+                            } else if kp.id.id == 8 {
+                                match pd.id.id {
+                                    240003 => val += 170.0, // Respiration
+                                    254001 => val += 145.0, // Insurance Benefits
+                                    240016 => val += 85.0,
+                                    240015 => val += 75.0,
+                                    250001 => val += 60.0,
+                                    _ => {}
+                                }
+                            } else {
+                                match pd.id.id {
+                                    240016 => val += 60.0,
+                                    240015 => val += 55.0,
+                                    250001 => val += 50.0,
+                                    240003 => val += 35.0,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 if val > 1.5 {
                     p_list.push(DonorPassiveEntry {
@@ -2867,6 +3178,127 @@ fn score_combat_page(
         }
     }
 
+    match target.stage_id {
+        Some(206005) if kp.is_some_and(|k| k.id.id == 250022) => {
+            // Red Mist signature cost-reduction engine for Gebura Realization.
+            match card.id.id {
+                607003 => total += 52.0, // Upstanding Slash
+                607004 => total += 48.0, // Spear
+                607005 => total += 42.0, // Level Slash
+                607006 => total += 36.0, // Focus Spirit
+                607007 => total += 26.0, // Onrush
+                _ if card.cost == 0 && card.effective_mechanics().draw_cards <= 0.0 => {
+                    total -= 12.0;
+                }
+                _ => {}
+            }
+        }
+        Some(207005) => {
+            // Logging refills everyone to full Light every round; favor 3-4 cost + strong Draw so Light burns to 0 and hand never empties.
+            let m = card.effective_mechanics();
+            if card.cost >= 3 && card.cost <= 4 {
+                total += 26.0;
+            } else if card.cost == 2 {
+                total += 10.0;
+            } else if card.cost == 0 && m.draw_cards <= 0.0 {
+                total -= 24.0;
+            } else if card.cost == 1 && m.draw_cards <= 0.0 {
+                total -= 10.0;
+            }
+            if m.draw_cards >= 2.0 {
+                total += 26.0;
+            } else if m.draw_cards > 0.0 {
+                total += 16.0;
+            }
+        }
+        Some(208004 | 209004) if kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5 => {
+            // Blockma staples for Purple Tear Guard Stance on Binah/Hokma Realizations.
+            let guard_dice: Vec<f32> = card
+                .dice
+                .iter()
+                .filter(|d| d.btype == BehaviourType::Def && d.detail == BehaviourDetail::Guard)
+                .map(|d| d.avg())
+                .collect();
+            if guard_dice.len() >= 2 {
+                total += 28.0;
+                let avg_g = guard_dice.iter().sum::<f32>() / guard_dice.len() as f32;
+                if avg_g >= 7.0 {
+                    total += 38.0; // Bi An / Serpentine Barrier / Sturdy Defense tier
+                }
+            }
+            if card.script.eq_ignore_ascii_case("warpOvercharge") {
+                // PT Guard Stance is immune to Immobilize (BattleUnitBuf_purpleDefense); offset the global -6 penalty.
+                total += 76.0;
+            } else if card.id.id == 610002 {
+                total += 50.0; // Bi An
+            } else if card.id.id == 601004 {
+                total += 48.0; // Sturdy Defense
+            } else if card.id.id == 603007 {
+                total += 42.0; // Energy Conversion
+            } else if card.id.id == 611007 {
+                total += 32.0; // The Will of the City
+            }
+        }
+        Some(70001) => {
+            match card.id.id {
+                610008 => total += 36.0, // Chi Wen (3-cost Burn powerhouse)
+                601001 => total += 30.0, // Emotional Turbulence (3-cost Liu clash monster, buffed by 240308)
+                611007 => total += 28.0, // The Will of the City (+2 Light +1 draw)
+                505004 => total += 28.0, // Will of the Prescript (draw 3)
+                605008 => total += 26.0, // Unlock-I
+                610004 => total += 26.0, // Bi Xi (Burn)
+                610010 => total += 24.0, // Fiery Dragon Slash (balanced so 70003/70004 keep FDS copies)
+                605007 => total += 24.0, // Multislash (+2 Light)
+                601004 => total += 20.0, // Sturdy Defense (+2 draw so Xiao/Lowell/Mirinae never hit H=0!)
+                610002 => total += 18.0, // Bi An (Burn/Block)
+                611006 => total += 16.0, // Keep Blind Faith copies free for 70003
+                608014 => total += 14.0, // Graze the Grass
+                409001 | 609006 | 614005 | 602012 => total -= 18.0, // Avoid weak non-draw fillers
+                _ => {}
+            }
+        }
+        Some(70003) => {
+            match card.id.id {
+                611006 => total += 38.0, // Blind Faith
+                609010 => total += 36.0, // Serpentine Barrier (3x Guard + Counter for Block-Stagger!)
+                609005 => total += 36.0, // Laceration
+                610002 => total += 34.0, // Bi An
+                601004 => total += 30.0, // Sturdy Defense
+                609009 => total += 26.0, // Clean Up / Bleed Slash
+                505004 => total += 26.0, // Will of the Prescript
+                611007 => total += 28.0, // The Will of the City
+                605007 => total += 24.0, // Multislash
+                610010 => total += 22.0, // Fiery Dragon Slash
+                506007 => total += 14.0, // Energy Cycle
+                608014 => total += 12.0, // Graze the Grass
+                501007 => total += 12.0, // To Overcome Crisis
+                603007 if kp.is_some_and(|k| k.id.id == 250023) => total += 38.0, // Energy Conversion on Nikolai
+                603007 if !kp.is_some_and(|k| k.id.id == 250023) => total -= 25.0, // No dead Energy Conversion without Charge!
+                608004 if kp.is_some_and(|k| k.id.id == 250023) => total += 40.0, // Disposal on Nikolai
+                506006 | 608015 if kp.is_some_and(|k| k.id.id == 250023) => total += 32.0, // Leap / Concentration on Nikolai
+                701004 | 701007 => total += 16.0, // Hana staples (Divinatory Impact + Godspeed)
+                _ => {}
+            }
+        }
+        Some(70004) => {
+            match card.id.id {
+                611007 => total += 34.0, // The Will of the City
+                611006 => total += 28.0, // Blind Faith (huge clash/damage)
+                601004 => total += 26.0, // Sturdy Defense (+2 draw + Block)
+                610010 => total += 24.0, // Fiery Dragon Slash
+                610002 => total += 22.0, // Bi An
+                501007 => total += 26.0, // To Overcome Crisis
+                506007 => total += 24.0, // Energy Cycle
+                605007 => total += 24.0, // Multislash
+                505004 => total += 24.0, // Will of the Prescript
+                608014 => total += 22.0, // Graze the Grass (0-cost Charge+Light)
+                603007 if !kp.is_some_and(|k| k.id.id == 250025) => total -= 25.0, // Never give dead Energy Conversion to non-Charge Hana Fixers!
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
     total
 }
 
@@ -2928,6 +3360,42 @@ fn build_optimal_deck(
         .map(|c| (c, score_combat_page(c, target, bias, mode, &passive_defs, kp)))
         .collect();
 
+    let is_gebura_red_mist =
+        target.stage_id == Some(206005) && kp.is_some_and(|k| k.id.id == 250022);
+    let is_hokma_pt_guard =
+        matches!(target.stage_id, Some(208004 | 209004)) && kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5;
+    let is_binah_pt_blunt =
+        target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250035) && bias.blunt_w >= 2.5;
+    let is_binah_pt_slash =
+        target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250035) && bias.slash_w >= 2.5;
+    let is_binah_sing = target.stage_id == Some(208004)
+        && kp.is_some_and(|k| matches!(k.id.id, 250036 | 250051));
+    let is_group_a_seeded = is_gebura_red_mist
+        || is_hokma_pt_guard
+        || is_binah_pt_blunt
+        || is_binah_pt_slash
+        || is_binah_sing
+        || (target.stage_id == Some(208004) && kp.is_some_and(|k| matches!(k.id.id, 250026 | 250023)))
+        || (target.stage_id == Some(209004) && kp.is_some_and(|k| k.id.id == 250023))
+        || (target.stage_id == Some(70003) && kp.is_some_and(|k| matches!(k.id.id, 250035 | 250023)));
+    if is_group_a_seeded {
+        return build_deck_candidate(
+            db,
+            kp,
+            &passive_defs,
+            &base_eligible,
+            available_cards,
+            target,
+            mode,
+            max_chapter,
+            theorycraft_all,
+            is_binah_sing,
+            is_hokma_pt_guard,
+            is_binah_pt_blunt,
+            is_binah_pt_slash,
+        );
+    }
+
     let avail_singleton_payoffs = base_eligible
         .iter()
         .filter(|(c, _)| is_singleton_payoff_card(c))
@@ -2946,6 +3414,9 @@ fn build_optimal_deck(
             max_chapter,
             theorycraft_all,
             false,
+            false,
+            false,
+            false,
         );
         let mut avail_sing = available_cards.clone();
         let deck_sing = build_deck_candidate(
@@ -2959,10 +3430,15 @@ fn build_optimal_deck(
             max_chapter,
             theorycraft_all,
             true,
+            false,
+            false,
+            false,
         );
         let score_non = score_finished_deck(db, kp, &passive_defs, &base_eligible, &deck_non, false);
         let score_sing = score_finished_deck(db, kp, &passive_defs, &base_eligible, &deck_sing, true);
-        if score_sing > score_non {
+        let force_binah_singleton = matches!(target.stage_id, Some(208004 | 70001))
+            && kp.is_some_and(|k| matches!(k.id.id, 250036 | 250051));
+        if score_sing > score_non || (force_binah_singleton && deck_sing.len() == 9) {
             *available_cards = avail_sing;
             return deck_sing;
         }
@@ -2991,6 +3467,9 @@ fn build_optimal_deck(
         max_chapter,
         theorycraft_all,
         use_singleton,
+        false,
+        false,
+        false,
     )
 }
 
@@ -3086,6 +3565,9 @@ fn build_deck_candidate(
     max_chapter: i32,
     theorycraft_all: bool,
     use_singleton: bool,
+    is_hokma_pt_guard: bool,
+    is_binah_pt_blunt: bool,
+    is_binah_pt_slash: bool,
 ) -> Vec<LorId> {
     let mut eligible: Vec<(&CombatPage, f32)> = base_eligible
         .iter()
@@ -3134,7 +3616,10 @@ fn build_deck_candidate(
     let innate_smoke = has_puffy && key_page_has_innate_smoke(kp, passive_defs);
     let avail_charge_gens: usize = eligible
         .iter()
-        .filter(|(c, _)| is_charge_generator_card(c))
+        .filter(|(c, _)| {
+            is_charge_generator_card(c)
+                || (is_hokma_pt_guard && c.script.eq_ignore_ascii_case("warpOvercharge"))
+        })
         .map(|(c, _)| max_copies_for(c))
         .sum();
     let avail_smoke_gens: usize = eligible
@@ -3200,9 +3685,38 @@ fn build_deck_candidate(
     } else {
         3
     };
-    let max_high_cost: usize = if speed_dice >= 3 { 3 } else { 2 };
-    let max_four_cost = if speed_dice >= 3 || mode == Playstyle::Manual { 2 } else { 1 };
-    let max_cost_sum = if speed_dice <= 1 {
+    let is_gebura_red_mist =
+        target.stage_id == Some(206005) && kp.is_some_and(|k| k.id.id == 250022);
+    let is_chesed_final = target.stage_id == Some(207005);
+    let is_hod_greta = target.stage_id == Some(70003);
+    let is_malkuth_philip = target.stage_id == Some(70001);
+    let max_high_cost: usize = if is_hokma_pt_guard {
+        6
+    } else if is_chesed_final {
+        5
+    } else if is_gebura_red_mist || is_hod_greta || is_malkuth_philip {
+        4
+    } else if speed_dice >= 3 {
+        3
+    } else {
+        2
+    };
+    let max_four_cost = if is_hokma_pt_guard || is_chesed_final {
+        3
+    } else if speed_dice >= 3 || mode == Playstyle::Manual {
+        2
+    } else {
+        1
+    };
+    let max_cost_sum = if is_chesed_final {
+        26
+    } else if is_hokma_pt_guard {
+        24
+    } else if is_gebura_red_mist {
+        22
+    } else if is_hod_greta || is_malkuth_philip {
+        20
+    } else if speed_dice <= 1 {
         16
     } else if speed_dice == 2 {
         15
@@ -3213,8 +3727,398 @@ fn build_deck_candidate(
     let mut four_cost_count = 0usize;
     let reserve_high_for_mass = usize::from(target.enemy_has_mass_attack);
 
+    // Stage-gated authentic core engine seeds (Red Mist on 206005; Blockma PT Guard Stance on 209004).
+    if is_gebura_red_mist {
+        let rm_seed: [(i32, usize); 5] = [
+            (607003, 3), // Upstanding Slash
+            (607004, 2), // Spear
+            (607005, 2), // Level Slash
+            (607006, 1), // Focus Spirit
+            (607007, 1), // Onrush
+        ];
+        for (cid, want) in rm_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(
+                        c,
+                        &mut deck,
+                        &mut in_deck,
+                        available_cards,
+                        &mut light_sum,
+                        &mut draw_sum,
+                        &mut cost_sum,
+                        &mut econ_count,
+                    );
+                    if c.cost >= 3 {
+                        high_cost_count += 1;
+                    }
+                    if c.cost >= 4 {
+                        four_cost_count += 1;
+                    }
+                    if c.effective_mechanics().draw_cards > 0.0 {
+                        draw_cards_in_deck += 1;
+                    }
+                }
+            }
+        }
+    } else if is_hokma_pt_guard {
+        let blockma_seed: [(Option<i32>, Option<&str>, usize); 6] = [
+            (None, Some("warpOvercharge"), 2), // Overcharge (PT Guard Stance is immune to Immobilize)
+            (Some(603007), None, 2),           // Energy Conversion (+3 Light + 1 Draw)
+            (Some(611007), None, 2),           // The Will of the City (+2 Light + 1 Draw)
+            (Some(608014), None, 1),           // Graze the Grass (0-cost Charge + Light gen)
+            (Some(610002), None, 1),           // Bi An (massive Block/Counter)
+            (Some(601004), None, 1),           // Sturdy Defense (massive Block + 2 Draw)
+        ];
+        for (cid_opt, script_opt, want) in blockma_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| {
+                cid_opt.is_some_and(|cid| c.id.id == cid)
+                    || script_opt.is_some_and(|sc| c.script.eq_ignore_ascii_case(sc))
+            }) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(
+                        c,
+                        &mut deck,
+                        &mut in_deck,
+                        available_cards,
+                        &mut light_sum,
+                        &mut draw_sum,
+                        &mut cost_sum,
+                        &mut econ_count,
+                    );
+                    if c.cost >= 3 {
+                        high_cost_count += 1;
+                    }
+                    if c.cost >= 4 {
+                        four_cost_count += 1;
+                    }
+                    if c.effective_mechanics().draw_cards > 0.0 {
+                        draw_cards_in_deck += 1;
+                    }
+                    if is_charge_generator_card(c) || c.script.eq_ignore_ascii_case("warpOvercharge") {
+                        charge_gens_in_deck += 1;
+                        charge_gen_cards += 1;
+                    }
+                    if is_charge_spender_card(c) {
+                        charge_spenders_in_deck += 1;
+                    }
+                }
+            }
+        }
+    } else if is_binah_pt_blunt {
+        let binah_pt_blunt: [(i32, usize); 5] = [
+            (610008, 2), // Chi Wen
+            (602008, 2), // Steel Knuckles
+            (611007, 2), // The Will of the City
+            (608014, 2), // Graze the Grass
+            (602012, 1), // Class and Respect
+        ];
+        for (cid, want) in binah_pt_blunt {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if is_binah_pt_slash {
+        let binah_pt_slash: [(i32, usize); 5] = [
+            (610010, 2), // Fiery Dragon Slash
+            (601001, 1), // Emotional Turbulence
+            (611007, 2), // The Will of the City
+            (602012, 2), // Class and Respect
+            (608014, 2), // Graze the Grass (2x 0-cost so PT never bricks under SmallBeak +1 Cost)
+        ];
+        for (cid, want) in binah_pt_slash {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250036) {
+        if use_singleton {
+            let xiao_sing_seed: [(Option<i32>, Option<&str>, Option<&str>); 9] = [
+                (Some(611006), None, None),                                      // Blind Faith
+                (Some(610010), None, None),                                      // Fiery Dragon Slash
+                (Some(610002), None, None),                                      // Bi An
+                (Some(601004), None, None),                                      // Sturdy Defense
+                (None, Some("drawCard3highlander"), Some("Will of the Prescript")),
+                (None, Some("draw1CardAndHighlanderEnergy"), Some("Multislash")),
+                (None, Some("indexRelease1"), Some("Unlock-I")),
+                (Some(611007), None, None),                                      // The Will of the City
+                (Some(608014), None, None),                                      // Graze the Grass
+            ];
+            for (cid_opt, sc_opt, name_opt) in xiao_sing_seed {
+                if deck.len() >= 9 {
+                    break;
+                }
+                if let Some(&(c, _)) = eligible.iter().find(|(c, _)| {
+                    cid_opt.is_some_and(|id| c.id.id == id)
+                        || sc_opt.is_some_and(|sc| c.script.eq_ignore_ascii_case(sc))
+                        || name_opt.is_some_and(|nm| c.name.eq_ignore_ascii_case(nm))
+                }) && in_deck.get(&c.id).copied().unwrap_or(0) == 0
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 || is_unlock_engine(c) { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        } else {
+            let xiao_binah_seed: [(i32, usize); 5] = [
+                (611006, 2), // Blind Faith (10-15, 10-14, 10-14 crushes Power Null BigEye)
+                (610010, 2), // Fiery Dragon Slash
+                (611007, 2), // The Will of the City
+                (601004, 1), // Sturdy Defense
+                (608014, 2), // Graze the Grass
+            ];
+            for (cid, want) in xiao_binah_seed {
+                if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                    let max_c = want.min(c.rarity.max_deck_copies());
+                    while deck.len() < 9
+                        && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                        && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                    {
+                        take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                        if c.cost >= 3 { high_cost_count += 1; }
+                        if c.cost >= 4 { four_cost_count += 1; }
+                        if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                        if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                        if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                    }
+                }
+            }
+        }
+    } else if target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250051) {
+        if use_singleton {
+            let yan_sing_seed: [(Option<i32>, Option<&str>, Option<&str>); 9] = [
+                (Some(611001), None, None),                                      // Distorted Blade
+                (Some(611006), None, None),                                      // Blind Faith
+                (Some(610010), None, None),                                      // Fiery Dragon Slash
+                (Some(601004), None, None),                                      // Sturdy Defense
+                (None, Some("drawCard3highlander"), Some("Will of the Prescript")),
+                (None, Some("draw1CardAndHighlanderEnergy"), Some("Multislash")),
+                (None, Some("indexRelease1"), Some("Unlock-I")),
+                (Some(611007), None, None),                                      // The Will of the City
+                (Some(608014), None, None),                                      // Graze the Grass
+            ];
+            for (cid_opt, sc_opt, name_opt) in yan_sing_seed {
+                if deck.len() >= 9 {
+                    break;
+                }
+                if let Some(&(c, _)) = eligible.iter().find(|(c, _)| {
+                    cid_opt.is_some_and(|id| c.id.id == id)
+                        || sc_opt.is_some_and(|sc| c.script.eq_ignore_ascii_case(sc))
+                        || name_opt.is_some_and(|nm| c.name.eq_ignore_ascii_case(nm))
+                }) && in_deck.get(&c.id).copied().unwrap_or(0) == 0
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 || is_unlock_engine(c) { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        } else {
+            let yan_binah_seed: [(i32, usize); 6] = [
+                (611001, 1), // Distorted Blade
+                (611006, 1), // Blind Faith (3rd copy for Power Null BigEye)
+                (610010, 2), // Fiery Dragon Slash
+                (611007, 2), // The Will of the City
+                (608014, 2), // Graze the Grass
+                (602008, 1), // Steel Knuckles
+            ];
+            for (cid, want) in yan_binah_seed {
+                if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                    let max_c = want.min(c.rarity.max_deck_copies());
+                    while deck.len() < 9
+                        && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                        && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                    {
+                        take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                        if c.cost >= 3 { high_cost_count += 1; }
+                        if c.cost >= 4 { four_cost_count += 1; }
+                        if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                        if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                        if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                    }
+                }
+            }
+        }
+    } else if target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250026) {
+        let rudolph_seed: [(i32, usize); 6] = [
+            (608011, 2), // Bulky Impact (c2 Blunt BP burst)
+            (608014, 2), // Graze the Grass
+            (611007, 2), // The Will of the City
+            (506006, 1), // Leap
+            (603007, 1), // Energy Conversion
+            (608015, 1), // Concentration
+        ];
+        for (cid, want) in rudolph_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if is_hod_greta && kp.is_some_and(|k| k.id.id == 250035) && !use_singleton {
+        let hod_pt_seed: [(i32, usize); 6] = [
+            (609010, 2), // Serpentine Barrier (2-cost, 3x Guard + Counter)
+            (610002, 1), // Bi An (3-cost, Block + Counter + Draw)
+            (601004, 1), // Sturdy Defense (3-cost, Block + 2 Draw)
+            (611006, 1), // Blind Faith (3-cost, 10-15x3 -> Meat rescue & clash)
+            (506007, 2), // Energy Cycle (0-cost, +2 Light!)
+            (501007, 2), // To Overcome Crisis (0-cost, Draw/Light!)
+        ];
+        for (cid, want) in hod_pt_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if is_hod_greta && kp.is_some_and(|k| k.id.id == 250023) {
+        let hod_nikolai_seed: [(i32, usize); 7] = [
+            (608004, 1), // Disposal (execute <= 50% HP!)
+            (608014, 2), // Graze the Grass (+Charge +Light)
+            (603007, 2), // Energy Conversion (+3 Light)
+            (506006, 1), // Leap (+2 Draw)
+            (608015, 1), // Concentration (+Charge)
+            (611006, 1), // Blind Faith (heavy clash)
+            (601004, 1), // Sturdy Defense (+2 Draw + Block)
+        ];
+        for (cid, want) in hod_nikolai_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250023) {
+        type SeedSpec = (Option<i32>, Option<&'static str>, Option<&'static str>, usize);
+        let nikolai_binah_seed: [SeedSpec; 6] = [
+            (Some(608004), None, None, 1),                                   // Disposal (nicolaiCard2)
+            (Some(608014), None, None, 2),                                   // Graze the Grass
+            (Some(611007), None, None, 2),                                   // The Will of the City
+            (Some(603007), None, None, 2),                                   // Energy Conversion
+            (Some(608015), None, None, 1),                                   // Concentration
+            (Some(506006), Some("drawCardWarp"), Some("Leap"), 1),           // Leap (fallback by script/name)
+        ];
+        for (cid_opt, sc_opt, name_opt, want) in nikolai_binah_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| {
+                cid_opt.is_some_and(|id| c.id.id == id)
+                    || sc_opt.is_some_and(|sc| {
+                        c.script.eq_ignore_ascii_case(sc)
+                            || c.script.eq_ignore_ascii_case("drawCardWarpOnly")
+                    })
+                    || name_opt.is_some_and(|nm| c.name.eq_ignore_ascii_case(nm))
+            }) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if target.stage_id == Some(209004) && kp.is_some_and(|k| k.id.id == 250023) {
+        let nikolai_hokma_seed: [(i32, usize); 7] = [
+            (608004, 1), // Disposal (nicolaiCard2)
+            (608014, 2), // Graze the Grass
+            (611007, 2), // The Will of the City
+            (506006, 1), // Leap
+            (608015, 1), // Concentration
+            (603007, 1), // Energy Conversion
+            (610010, 1), // Fiery Dragon Slash
+        ];
+        for (cid, want) in nikolai_hokma_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    }
+
     // Pass 1a: Seed Light-restore cards first so high-scoring Draw/beatdown pages can never starve Light regen
-    let want_light_cards = if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight) {
+    let is_long_realization_draw =
+        matches!(target.stage_id, Some(208004 | 209004)) && !is_hokma_pt_guard;
+    let want_light_cards = if is_chesed_final {
+        2usize
+    } else if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight) {
         3usize
     } else if speed_dice >= 2 || target.long_fight {
         2usize
@@ -3228,7 +4132,9 @@ fn build_deck_candidate(
     } else {
         2usize
     };
-    let max_light_seed_slots = if target.long_fight && speed_dice >= 2 && !use_singleton {
+    let max_light_seed_slots = if is_long_realization_draw
+        || (target.long_fight && speed_dice >= 2 && !use_singleton)
+    {
         3usize
     } else {
         5usize
@@ -3286,7 +4192,13 @@ fn build_deck_candidate(
             let conditional_light = is_charge_spender_card(c) || is_smoke_spender_card(c);
             let tier_match = match tier {
                 // Guarantee unconditional 0-cost Light restore first to prevent L=1 bricked hands.
-                0 => c.cost == 0 && eff_light > 0.0 && !conditional_light,
+                // On 207005 Logging refills everyone to full Light each round, so skip 0-cost non-draw Light cards.
+                0 => {
+                    c.cost == 0
+                        && eff_light > 0.0
+                        && !conditional_light
+                        && (!is_chesed_final || m.draw_cards > 0.0)
+                }
                 1 => c.cost <= 1 && eff_light > c.cost as f32 && !conditional_light,
                 2 => c.cost <= 2 && eff_light > c.cost as f32,
                 3 => c.cost <= 2 && eff_light >= c.cost as f32,
@@ -3346,14 +4258,18 @@ fn build_deck_candidate(
     }
 
     // Pass 1b: Seed Page-Draw setup pages second (prefer multi-draw/dual Light+Draw engines first; dual Light+Draw from 1a already counts)
-    let want_draw_cards = if speed_dice >= 3 {
+    let want_draw_cards = if is_chesed_final || is_long_realization_draw {
+        4usize
+    } else if speed_dice >= 3 {
         3usize
     } else if max_chapter >= 5 && speed_dice >= 2 {
         2usize
     } else {
         1usize
     };
-    let want_draw_sum = if speed_dice >= 3 {
+    let want_draw_sum = if is_chesed_final || is_long_realization_draw {
+        5.0f32
+    } else if speed_dice >= 3 {
         3.0f32
     } else if max_chapter >= 5 && speed_dice >= 2 {
         2.5f32
@@ -3362,7 +4278,9 @@ fn build_deck_candidate(
     } else {
         1.0f32
     };
-    let max_seed_total = if speed_dice <= 1 && max_chapter <= 2 {
+    let max_seed_total = if is_chesed_final || is_long_realization_draw {
+        6usize
+    } else if speed_dice <= 1 && max_chapter <= 2 {
         2usize
     } else if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
         5usize
@@ -3373,7 +4291,9 @@ fn build_deck_candidate(
     }
     .max(
         (light_cards + want_draw_cards).min(
-            if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
+            if is_chesed_final || is_long_realization_draw {
+                6
+            } else if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
                 5
             } else {
                 4
@@ -3381,7 +4301,9 @@ fn build_deck_candidate(
         ),
     )
     .min(
-        if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
+        if is_chesed_final || is_long_realization_draw {
+            6
+        } else if speed_dice >= 3 || (speed_dice >= 2 && target.long_fight && max_chapter >= 5) {
             5
         } else {
             4
@@ -4977,6 +5899,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         let cost6: i32 = pass6.iter().filter_map(|id| db.passives.get(id)).map(|p| p.cost).sum();
         assert_eq!(cost6, 9, "Ch.6 10pt budget should allow 3x3=9pt even on passive_cost=6 page (got {cost6})");
@@ -4995,6 +5918,7 @@ mod tests {
             false,
             false,
             false,
+            None,
         );
         let cost7: i32 = pass7.iter().filter_map(|id| db.passives.get(id)).map(|p| p.cost).sum();
         assert_eq!(cost7, 12, "Ch.7 12pt budget should allow 4x3=12pt on passive_cost=6 page (got {cost7})");
@@ -6908,6 +7832,7 @@ mod tests {
             true,
             false,
             false,
+            None,
         );
         let power_cnt = picked.iter().filter_map(|id| db.passives.get(id)).filter(|p| passive_is_power(p)).count();
         let sustain_cnt = picked.iter().filter_map(|id| db.passives.get(id)).filter(|p| passive_is_pure_sustain(p)).count();
@@ -7202,6 +8127,7 @@ mod tests {
             true,
             false,
             true,
+            None,
         );
         let sustain_cnt = picked.iter().filter_map(|id| db.passives.get(id)).filter(|p| passive_is_pure_sustain(p)).count();
         assert_eq!(sustain_cnt, 2, "Expected both Health+Mind Hauler on dual-sustain copy-deck fight, got {picked:?}");
