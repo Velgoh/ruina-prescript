@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.0 (2026-12-28)
+
+- **100% Endgame Conquest (All 10 Floor Realizations, Full Ensemble, Keter, Black Silence & Distorted Ensemble):**
+  - *Group A Realizations (`4/4`)*: Gebura (`206005`), Chesed (`207005`), Binah (`208004`), and Hokma (`209004`) realizations verified `>= 2/3 WON`.
+  - *Group B Reverberation Ensemble (`4/4`)*: Philip (`70001`), Greta (`70003`), Bremen (`70004`), and Vermilion Cross (`70008`) verified `>= 2/3 WON`.
+  - *Group C Final Endgame Bosses (`3/3`)*: Keter Realization — Silent Girl (`210009`), The Black Silence (`60003`, 1-floor Gebura solo `3/3 WON`), and Distorted Reverberation Ensemble (`60004`, 2-floor clears `3/3 WON`).
+- **Strictly ID-Scoped Endgame Optimizer Builds:**
+  - Enabled locked-patron passive attribution for *Binah* on `60003` and `60004` backup floors without modifying her fixed deck.
+  - Preserved all 9 Impurity Speed-III *Nuovo Fabric* Ensemble Key Pages (`260005`–`260013`) from passive-donor consumption on `60003` and `60004`, prioritized *Nikolai* / *Xiao* / *Yan* / *Tanya* + *Myongest* *Purple Tear* Guard Stance on *Yesod* Floor 1 (`60004`), and banned *Pluto* (`260014`) contracts on multi-floor endgame gauntlets.
+  - Balanced *Purple Tear* Guard Stance Light curve on `60003` (`max_high_cost = 3`) and prioritized *Sturdy Defense* / *Bi An* over *Blind Faith* on *Gebura* allies.
+  - Kept *Purple Tear* Guard passive attribution favoring *Liquified Flesh* + *Your Shield* on `60003`/`60004` while freeing *Health Hauler* / *Mind Hauler* donors for backup floors.
+- **Version Sync (`1.1.0`):** Updated workspace package version and `EXPECTED_BRIDGE_VERSION` to `1.1.0` (paired with `RuinaCompanionBridge-v1.1.0.zip`); handshake tests accept `1.1.0` and reject `1.0.0`, `0.3.0`, `0.2.0`, and `0.1.0`.
+
 ## v1.0.0 (2026-12-26)
 
 - **Full-Game Coverage (Ch.1–Ch.7 & Endgame):** Expanded optimizer floor-counter scoring (`50009` Red Mist, `50013` Xiao, `60003` Black Silence, `60004` Distorted Reverberation Ensemble), preferred **The Red Mist** (`#250022`) on Gebura Slot 0, built full 4-stance **Purple Tear** (`#250035`) decks on backup floors, and avoided Yujin (`#240001`) on long multi-wave fights.

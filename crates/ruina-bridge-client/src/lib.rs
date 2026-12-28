@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47291;
-pub const EXPECTED_BRIDGE_VERSION: &str = "1.0.0";
+pub const EXPECTED_BRIDGE_VERSION: &str = "1.1.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LiveUnitStatus {
@@ -367,7 +367,7 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 if line.contains("\"ping\"") {
-                    writeln!(sock, r#"{{"ok":true,"version":"1.0.0"}}"#).unwrap();
+                    writeln!(sock, r#"{{"ok":true,"version":"1.1.0"}}"#).unwrap();
                 } else if line.contains("\"status\"") {
                     writeln!(
                         sock,
@@ -432,6 +432,13 @@ mod tests {
             ..Default::default()
         };
         assert!(ok_status.is_bridge_version_compatible());
+
+        let v1_status = LiveGameStatus {
+            ok: true,
+            bridge_version: "1.0.0".to_string(),
+            ..Default::default()
+        };
+        assert!(!v1_status.is_bridge_version_compatible());
 
         let prev_status = LiveGameStatus {
             ok: true,

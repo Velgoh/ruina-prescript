@@ -270,8 +270,16 @@ pub fn optimize_floor_squad(
                 if !kp.can_equip || is_fixed_deck_kp(kp) {
                     return None;
                 }
-                if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004)) && b.book_id.id == 250024 {
-                    // Reserve Myo strictly as donor for Myongest attribution on Group A Realizations.
+                if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004 | 210009 | 60003 | 60004)) && b.book_id.id == 250024 {
+                    // Reserve Myo strictly as donor for Myongest attribution on endgame Realizations/bosses.
+                    return None;
+                }
+                if target.stage_id == Some(60004) && b.book_id.id == RED_MIST_BOOK_ID {
+                    // Reserve Red Mist strictly as The Strongest donor for Yesod's Myongest Purple Tear on 60004.
+                    return None;
+                }
+                if target.stage_id == Some(60003) && seph != Sephirah::Gebura && b.book_id.id == RED_MIST_BOOK_ID {
+                    // Reserve Red Mist exclusively for Floor 1 (Gebura) on Black Silence.
                     return None;
                 }
                 let s = score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available);
@@ -454,8 +462,9 @@ fn build_purple_tear_stances(
         },
     ];
     let is_hokma_pt_guard =
-        matches!(target.stage_id, Some(208004 | 209004)) && kp.is_some_and(|k| k.id.id == 250035);
-    let is_binah_pt = target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250035);
+        matches!(target.stage_id, Some(208004 | 209004 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250035);
+    let is_binah_pt =
+        matches!(target.stage_id, Some(208004 | 210009)) && kp.is_some_and(|k| k.id.id == 250035);
     let build_order: [usize; 4] = if is_binah_pt {
         // Guard FIRST (Overcharge/Bi An/Sturdy for Lamp/Beak/BigEye), Blunt SECOND (Justitia/SmallBeak), Slash THIRD, Pierce FOURTH.
         [3, 2, 0, 1]
@@ -656,19 +665,20 @@ fn rank_unlocked_floors(
                 }
             } else if is_black_silence_stage {
                 match f {
-                    // Best 3 non-Keter endgame floors for The Black Silence.
-                    Sephirah::Yesod => 520.0,
-                    Sephirah::Binah => 480.0,
-                    Sephirah::Gebura => 420.0,
+                    // Lead with fresh Myongest Red Mist (Gebura) -> Binah (Lock/Fairy) -> Yesod (PT Blunt + Chained Wrath + Dark Flame).
+                    Sephirah::Gebura => 700.0,
+                    Sephirah::Binah => 540.0,
+                    Sephirah::Yesod => 400.0,
                     _ => 0.0,
                 }
             } else if is_distorted_ensemble_stage {
                 match f {
-                    Sephirah::Yesod => 520.0,
-                    Sephirah::Binah => 480.0,
-                    Sephirah::Gebura => 450.0,
-                    Sephirah::Chesed => 300.0,
-                    Sephirah::Hokma => 260.0,
+                    // Lead with Yesod (Myongest PT Guard) -> Binah (Lock/Fairy) -> Keter (Black Silence Roland) -> Hokma -> Chesed.
+                    Sephirah::Yesod => 760.0,
+                    Sephirah::Binah => 600.0,
+                    Sephirah::Keter => 480.0,
+                    Sephirah::Hokma => 300.0,
+                    Sephirah::Chesed => 180.0,
                     _ => 0.0,
                 }
             } else {
@@ -950,6 +960,18 @@ pub fn optimize_backup_floor_squads(
                     if !kp.can_equip || is_fixed_deck_kp(kp) {
                         return None;
                     }
+                    if matches!(target.stage_id, Some(60003 | 60004)) && b.book_id.id == 250024 {
+                        // Reserve Myo strictly as Myongest donor for Gebura's Red Mist.
+                        return None;
+                    }
+                    if target.stage_id == Some(60004) && b.book_id.id == RED_MIST_BOOK_ID {
+                        // Reserve Red Mist strictly as The Strongest donor for Yesod's Myongest Purple Tear on 60004.
+                        return None;
+                    }
+                    if target.stage_id == Some(60003) && backup_floor != Sephirah::Gebura && b.book_id.id == RED_MIST_BOOK_ID {
+                        // Reserve Red Mist exclusively for Gebura on Black Silence.
+                        return None;
+                    }
                     Some((b, kp, score_key_page(db, kp, &target, &floor_bias, mode, discard_cards_available)))
                 })
                 .collect();
@@ -973,6 +995,34 @@ pub fn optimize_backup_floor_squads(
                                 *cnt = cnt.saturating_sub(1);
                             }
                         }
+                    }
+                    if matches!(target.stage_id, Some(60003 | 60004)) && !lib.pinned
+                        && let Some(kp) = db.key_pages.get(&lib.key_page_id)
+                    {
+                        if lib.key_page_instance_id > 0 {
+                            locked_instances.insert(lib.key_page_instance_id);
+                        }
+                        let discard_ready =
+                            key_page_is_discard_dependent(db, kp) && discard_cards_available >= 2;
+                        let (donors, passives, passive_sources) = pick_best_passives(
+                            db,
+                            kp,
+                            snap.chapter,
+                            &snap.owned_books,
+                            &mut locked_instances,
+                            &floor_bias,
+                            target_dmg_mults,
+                            mode,
+                            target.total_enemies,
+                            target.long_fight,
+                            discard_ready,
+                            target.enemy_copies_player_deck,
+                            target.stage_id,
+                        );
+                        lib.attributed_donor_instances = donors;
+                        lib.attributed_passive_ids = passives;
+                        lib.attributed_passive_sources = passive_sources;
+                        equipped_libs.push(lib);
                     }
                     continue;
                 }
@@ -1992,6 +2042,93 @@ fn score_key_page(
             },
             _ => {}
         }
+    } else if matches!(target.stage_id, Some(210009 | 60003 | 60004)) {
+        match target.stage_id {
+            Some(210009) => match kp.id.id {
+                // Keter Realization - Silent Girl: PT (Myongest) + Xiao + Yan + Nikolai (4 assistants alongside fixed Angela).
+                250035 => s += 280.0, // Purple Tear
+                250036 => s += 250.0, // Xiao
+                250051 => s += 230.0, // Yan
+                250023 => s += 210.0, // Nikolai
+                250022 => s -= 300.0, // Keep Red Mist as The Strongest donor for PT Myongest
+                250024 => s -= 500.0, // Keep Myo as Myo's Prowess donor
+                250026 => s -= 250.0, // Avoid Rudolph over core quartet
+                _ => {}
+            },
+            Some(60003) => match kp.id.id {
+                // Black Silence (Gebura -> Binah -> Yesod): Gebura gets Red Mist; Binah gets Xiao+Yan+Nikolai+Olivier; Yesod gets PT Blunt/Guard+Hana/Index.
+                250022 => {
+                    if bias.slash_w >= 1.3 && bias.bleed_w <= 1.05 {
+                        s += 300.0; // Gebura
+                    } else {
+                        s -= 500.0;
+                    }
+                }
+                250024 => s -= 500.0, // Reserve Myo as donor for Gebura Red Mist
+                260014 => s -= 400.0, // Ban Pluto so contract debuffs never hurt allies
+                250035 => {
+                    if bias.blunt_w >= 1.4 {
+                        s += 290.0; // Save Purple Tear for Yesod Blunt/Guard!
+                    } else {
+                        s -= 300.0;
+                    }
+                }
+                250036 => s += 260.0, // Xiao (Binah)
+                250051 => s += 240.0, // Yan (Binah)
+                250023 => s += 225.0, // Nikolai (Binah)
+                260004 => s += 210.0, // Olivier (Binah)
+                260011 => s += 215.0, // Tanya (Nuovo Fabric + Guts + Speed III)
+                260005 => s += 205.0, // Argalia (Nuovo Fabric + Ranged immunity + Speed III)
+                260002 => s += 190.0, // Mirinae (Yesod)
+                260008 => s += 190.0, // Greta (121 HP + Nuovo Fabric + Speed III)
+                260013 => s += 188.0, // Elena (Nuovo Fabric + Bloodfiendish + Speed III)
+                260010 => s += 182.0, // Oswald (Nuovo Fabric + Speed III)
+                260003 => s += 180.0, // Harold
+                260012 => s += 178.0, // Jae-heon (Nuovo Fabric + Speed III)
+                260006 => s += 172.0, // Philip (Nuovo Fabric + Speed III)
+                260007 => s += 170.0, // Eileen (Nuovo Fabric + Speed III)
+                250015 => s += 170.0, // Esther
+                260009 => s += 168.0, // Bremen (Nuovo Fabric + Speed III)
+                250016 => s += 160.0, // Hubert
+                250017 => s += 155.0, // Gloria (Gebura)
+                250025 => s += 145.0, // Maxim
+                250006 => s += 135.0, // Kalo
+                250026 => s -= 150.0, // Keep Speed-II Rudolph off Floor 1 Gebura!
+                _ => {}
+            },
+            Some(60004) => match kp.id.id {
+                // Distorted Ensemble (Yesod Myongest PT Guard -> Binah -> Hokma -> Chesed -> Netzach).
+                250022 => s -= 500.0, // Reserve Red Mist as The Strongest donor for Yesod's Myongest PT
+                250024 => s -= 500.0, // Reserve Myo as Myo's Prowess donor for Yesod's Myongest PT
+                260014 => s -= 400.0, // Ban Pluto so contract debuffs never hurt Hokma/Chesed allies
+                250035 => s += 360.0, // Purple Tear (Yesod Floor 1 Myongest Guard!)
+                250023 => s += 290.0, // Nikolai (Yesod Floor 1: +50% Mark on focused boss + team Str/End!)
+                250036 => s += 280.0, // Xiao (Yesod Floor 1: Burn dmg immune!)
+                250051 => s += 270.0, // Yan (Yesod Floor 1: Messenger +2 Str/End!)
+                260011 => s += 255.0, // Tanya (Yesod Floor 1: Nuovo Fabric + Guts + Speed III!)
+                260004 => s += 220.0, // Olivier
+                260005 => s += 205.0, // Argalia (Nuovo Fabric + Ranged immunity + Speed III)
+                260002 => s += 195.0, // Mirinae
+                260008 => s += 190.0, // Greta (121 HP + Nuovo Fabric + Speed III)
+                260013 => s += 188.0, // Elena (Nuovo Fabric + Bloodfiendish + Speed III)
+                260003 => s += 185.0, // Harold
+                260010 => s += 182.0, // Oswald (Nuovo Fabric + Speed III)
+                260012 => s += 178.0, // Jae-heon (Nuovo Fabric + Speed III)
+                250015 => s += 175.0, // Esther
+                260006 => s += 172.0, // Philip (Nuovo Fabric + Speed III)
+                260007 => s += 170.0, // Eileen (Nuovo Fabric + Speed III)
+                260009 => s += 168.0, // Bremen (Nuovo Fabric + Speed III)
+                250016 => s += 165.0, // Hubert
+                250017 => s += 155.0, // Gloria
+                250025 => s += 145.0, // Maxim
+                250006 => s += 135.0, // Kalo
+                250026 => s -= 150.0, // Keep Speed-II Rudolph off Floor 1 Yesod!
+                250002 => s += 110.0, // Lowell
+                250010 => s += 100.0, // Nemo
+                _ => {}
+            },
+            _ => {}
+        }
     }
     s
 }
@@ -2417,7 +2554,8 @@ fn pick_best_passives(
 
     let is_group_a_realization = matches!(stage_id, Some(206005 | 207005 | 208004 | 209004));
     let is_group_b_ensemble = matches!(stage_id, Some(70001 | 70002 | 70003 | 70004 | 70008));
-    let allow_dual_sustain = allow_dual_sustain || is_group_a_realization || is_group_b_ensemble;
+    let is_group_c_endgame = matches!(stage_id, Some(210009 | 60003 | 60004));
+    let allow_dual_sustain = allow_dual_sustain || is_group_a_realization || is_group_b_ensemble || is_group_c_endgame;
 
     let kp_has_innate_power = kp
         .passives
@@ -2459,6 +2597,10 @@ fn pick_best_passives(
             || locked_instances.contains(&b.instance_id)
             || !seen_donor_book_ids.insert(b.book_id.clone())
         {
+            continue;
+        }
+        if matches!(stage_id, Some(60003 | 60004)) && (260005..=260013).contains(&b.book_id.id) {
+            // Preserve all 9 Impurity Speed-III Nuovo-Fabric Ensemble key pages for equipping across active floors!
             continue;
         }
         let Some(dkp) = db.key_pages.get(&b.book_id) else {
@@ -2685,6 +2827,126 @@ fn pick_best_passives(
                                     250001 => val += 50.0,
                                     240003 => val += 35.0,
                                     _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if is_group_c_endgame {
+                    if matches!(pd.id.id, 255004 | 250026 | 256001 | 255001) {
+                        val -= 500.0; // Ban Madness, Rudolph's Survivor, Offensive Position, Smoke Overflow
+                    }
+                    match stage_id {
+                        Some(210009) => {
+                            if kp.id.id == 250035 {
+                                match pd.id.id {
+                                    250322 => val += 260.0, // The Strongest (Myongest PT)
+                                    250024 => val += 260.0, // Myo's Prowess
+                                    240016 => val += 65.0,  // Health Hauler
+                                    240015 => val += 55.0,  // Mind Hauler
+                                    241002 => val += 45.0,  // Liquified Flesh
+                                    _ => {}
+                                }
+                            } else {
+                                if matches!(pd.id.id, 250322 | 250024) {
+                                    val -= 500.0; // Reserve Myongest exclusively for PT
+                                }
+                                match pd.id.id {
+                                    240016 => val += 75.0,
+                                    240015 => val += 65.0,
+                                    250001 => val += 55.0,
+                                    240003 => val += 35.0,
+                                    254001 => val += 30.0,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(60003) => {
+                            if kp.id.id == 250022 {
+                                match pd.id.id {
+                                    250024 => val += 280.0, // Myo's Prowess on Gebura's Red Mist!
+                                    240016 => val += 75.0,  // Health Hauler
+                                    240015 => val += 65.0,  // Mind Hauler
+                                    250001 => val += 55.0,  // Fervor
+                                    _ => {}
+                                }
+                            } else {
+                                if matches!(pd.id.id, 250322 | 250024) {
+                                    val -= 500.0; // Reserve The Strongest & Myo's Prowess strictly for Gebura's Red Mist!
+                                }
+                                if kp.id.id == 250035 {
+                                    match pd.id.id {
+                                        241002 => val += 200.0, // Liquified Flesh (Guard)
+                                        220004 => val += 180.0, // Your Shield
+                                        240016 => val += 90.0,
+                                        240015 => val += 80.0,
+                                        250001 => val += 60.0,
+                                        _ => {}
+                                    }
+                                } else if kp.id.id == 8 {
+                                    match pd.id.id {
+                                        240003 => val += 170.0, // Respiration
+                                        254001 => val += 145.0,
+                                        240016 => val += 85.0,
+                                        240015 => val += 75.0,
+                                        250001 => val += 60.0,
+                                        _ => {}
+                                    }
+                                } else {
+                                    match pd.id.id {
+                                        240016 => val += 65.0,
+                                        240015 => val += 55.0,
+                                        250001 => val += 50.0,
+                                        241202 => val += 45.0, // Corpse Cleanup
+                                        221001 => val += 40.0, // Keeping in Stride
+                                        241002 => val += 40.0, // Liquified Flesh
+                                        220004 => val += 38.0, // Your Shield
+                                        240003 => val += 35.0,
+                                        250007 => val += 35.0, // Grit
+                                        254001 => val += 35.0, // Insurance Benefits
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        Some(60004) => {
+                            if kp.id.id == 250035 {
+                                match pd.id.id {
+                                    250322 => val += 280.0, // The Strongest (Myongest PT Guard on Yesod!)
+                                    250024 => val += 280.0, // Myo's Prowess (with Chained Wrath = Speed inf + +5 Power!)
+                                    241002 => val += 220.0, // Liquified Flesh (+1 Def power)
+                                    220004 => val += 200.0, // Your Shield (+1 Def power)
+                                    240016 => val -= 120.0, // Free Health Hauler for Binah Floor 2
+                                    240015 => val -= 120.0, // Free Mind Hauler for Binah Floor 2
+                                    _ => {}
+                                }
+                            } else {
+                                if matches!(pd.id.id, 250322 | 250024) {
+                                    val -= 500.0; // Reserve The Strongest & Myo's Prowess strictly for Yesod's PT!
+                                }
+                                if kp.id.id == 8 {
+                                    match pd.id.id {
+                                        240003 => val += 170.0, // Respiration
+                                        254001 => val += 145.0,
+                                        240016 => val += 85.0,
+                                        240015 => val += 75.0,
+                                        250001 => val += 60.0,
+                                        _ => {}
+                                    }
+                                } else {
+                                    match pd.id.id {
+                                        240016 => val += 65.0,
+                                        240015 => val += 55.0,
+                                        250001 => val += 50.0,
+                                        241202 => val += 45.0, // Corpse Cleanup
+                                        221001 => val += 40.0, // Keeping in Stride
+                                        241002 => val += 40.0, // Liquified Flesh
+                                        220004 => val += 38.0, // Your Shield
+                                        240003 => val += 35.0,
+                                        250007 => val += 35.0, // Grit
+                                        254001 => val += 35.0, // Insurance Benefits
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -3179,8 +3441,8 @@ fn score_combat_page(
     }
 
     match target.stage_id {
-        Some(206005) if kp.is_some_and(|k| k.id.id == 250022) => {
-            // Red Mist signature cost-reduction engine for Gebura Realization.
+        Some(206005 | 60003 | 60004) if kp.is_some_and(|k| k.id.id == 250022) => {
+            // Red Mist signature cost-reduction engine for Gebura Realization / Black Silence / Distorted Ensemble.
             match card.id.id {
                 607003 => total += 52.0, // Upstanding Slash
                 607004 => total += 48.0, // Spear
@@ -3211,7 +3473,7 @@ fn score_combat_page(
                 total += 16.0;
             }
         }
-        Some(208004 | 209004) if kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5 => {
+        Some(208004 | 209004 | 210009 | 60003 | 60004) if kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5 => {
             // Blockma staples for Purple Tear Guard Stance on Binah/Hokma Realizations.
             let guard_dice: Vec<f32> = card
                 .dice
@@ -3296,6 +3558,46 @@ fn score_combat_page(
                 _ => {}
             }
         }
+        Some(210009) => {
+            match card.id.id {
+                601004 => total += 34.0, // Sturdy Defense (+2 draw + strong Block)
+                610002 => total += 32.0, // Bi An
+                611007 => total += 30.0, // The Will of the City
+                605007 => total += 26.0, // Multislash
+                505004 => total += 26.0, // Will of the Prescript
+                611006 => total += 24.0, // Blind Faith
+                610010 => total += 22.0, // Fiery Dragon Slash
+                603007 if kp.is_some_and(|k| matches!(k.id.id, 250023 | 250035)) => total += 30.0,
+                603007 if !kp.is_some_and(|k| matches!(k.id.id, 250023 | 250035)) => total -= 25.0,
+                _ => {}
+            }
+        }
+        Some(60003) => {
+            match card.id.id {
+                601004 => total += 46.0, // Sturdy Defense (+2 draw + strong Block for Gebura allies)
+                610002 => total += 38.0, // Bi An
+                611007 => total += 30.0, // Will of the City
+                505004 => total += 26.0, // Will of the Prescript
+                605007 => total += 24.0, // Multislash
+                610010 => total += 22.0, // Fiery Dragon Slash
+                611006 => total -= 35.0, // Avoid Blind Faith on Gebura allies (hurts clash/sustain consistency)
+                603007 if !kp.is_some_and(|k| matches!(k.id.id, 250023 | 250025 | 250035)) => total -= 25.0,
+                _ => {}
+            }
+        }
+        Some(60004) => {
+            match card.id.id {
+                611007 => total += 30.0, // Will of the City
+                601004 => total += 28.0, // Sturdy Defense
+                610002 => total += 26.0, // Bi An
+                505004 => total += 26.0, // Will of the Prescript
+                605007 => total += 24.0, // Multislash
+                611006 => total += 22.0, // Blind Faith
+                610010 => total += 22.0, // Fiery Dragon Slash
+                603007 if !kp.is_some_and(|k| matches!(k.id.id, 250023 | 250025 | 250035)) => total -= 25.0,
+                _ => {}
+            }
+        }
         _ => {}
     }
 
@@ -3361,14 +3663,14 @@ fn build_optimal_deck(
         .collect();
 
     let is_gebura_red_mist =
-        target.stage_id == Some(206005) && kp.is_some_and(|k| k.id.id == 250022);
+        matches!(target.stage_id, Some(206005 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
     let is_hokma_pt_guard =
-        matches!(target.stage_id, Some(208004 | 209004)) && kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5;
+        matches!(target.stage_id, Some(208004 | 209004 | 210009 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5;
     let is_binah_pt_blunt =
-        target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250035) && bias.blunt_w >= 2.5;
+        matches!(target.stage_id, Some(208004 | 210009)) && kp.is_some_and(|k| k.id.id == 250035) && bias.blunt_w >= 2.5;
     let is_binah_pt_slash =
-        target.stage_id == Some(208004) && kp.is_some_and(|k| k.id.id == 250035) && bias.slash_w >= 2.5;
-    let is_binah_sing = target.stage_id == Some(208004)
+        matches!(target.stage_id, Some(208004 | 210009)) && kp.is_some_and(|k| k.id.id == 250035) && bias.slash_w >= 2.5;
+    let is_binah_sing = matches!(target.stage_id, Some(208004 | 210009))
         && kp.is_some_and(|k| matches!(k.id.id, 250036 | 250051));
     let is_group_a_seeded = is_gebura_red_mist
         || is_hokma_pt_guard
@@ -3686,12 +3988,12 @@ fn build_deck_candidate(
         3
     };
     let is_gebura_red_mist =
-        target.stage_id == Some(206005) && kp.is_some_and(|k| k.id.id == 250022);
+        matches!(target.stage_id, Some(206005 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
     let is_chesed_final = target.stage_id == Some(207005);
     let is_hod_greta = target.stage_id == Some(70003);
     let is_malkuth_philip = target.stage_id == Some(70001);
     let max_high_cost: usize = if is_hokma_pt_guard {
-        6
+        if target.stage_id == Some(60003) { 3 } else { 6 }
     } else if is_chesed_final {
         5
     } else if is_gebura_red_mist || is_hod_greta || is_malkuth_philip {
