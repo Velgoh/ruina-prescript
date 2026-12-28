@@ -324,7 +324,7 @@ pub fn apply_squads_to_nrbf_root(root: &mut NrbfValue, squads: &[FloorSquad]) ->
                 && (target_inst_set.contains(&eq_to)
                     || !all_equipped_insts.contains(&eq_to)
                     || chapter_cap <= 0);
-            if eq_to_target_or_unequipped || target_inst_set.contains(&b_inst) {
+            if eq_to_target_or_unequipped || target_inst_set.contains(&b_inst) || (eq_to == 0 && chapter_cap <= 0) {
                 b.set_key("equipedpassivebookinstanceid", NrbfValue::Int32(-1));
             }
             if b_inst > 0

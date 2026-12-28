@@ -270,7 +270,7 @@ pub fn optimize_floor_squad(
                 if !kp.can_equip || is_fixed_deck_kp(kp) {
                     return None;
                 }
-                if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004 | 210009 | 60003 | 60004)) && b.book_id.id == 250024 {
+                if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209003 | 209004 | 210006 | 210009 | 50014 | 60003 | 60004 | 70002 | 70006)) && b.book_id.id == 250024 {
                     // Reserve Myo strictly as donor for Myongest attribution on endgame Realizations/bosses.
                     return None;
                 }
@@ -293,7 +293,7 @@ pub fn optimize_floor_squad(
                 continue;
             }
             let prefer_red_mist = seph == Sephirah::Gebura && lib.unit_index == 0;
-            let prefer_purple_tear = (target.stage_id == Some(209004)
+            let prefer_purple_tear = (matches!(target.stage_id, Some(209003 | 209004))
                 && seph == Sephirah::Hokma
                 && lib.unit_index == 0)
                 || (target.stage_id == Some(207005)
@@ -462,9 +462,9 @@ fn build_purple_tear_stances(
         },
     ];
     let is_hokma_pt_guard =
-        matches!(target.stage_id, Some(208004 | 209004 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250035);
+        matches!(target.stage_id, Some(208004 | 209003 | 209004 | 210006 | 210009 | 60003 | 60004 | 70007)) && kp.is_some_and(|k| k.id.id == 250035);
     let is_binah_pt =
-        matches!(target.stage_id, Some(208004 | 210009)) && kp.is_some_and(|k| k.id.id == 250035);
+        matches!(target.stage_id, Some(208004 | 210006 | 210009)) && kp.is_some_and(|k| k.id.id == 250035);
     let build_order: [usize; 4] = if is_binah_pt {
         // Guard FIRST (Overcharge/Bi An/Sturdy for Lamp/Beak/BigEye), Blunt SECOND (Justitia/SmallBeak), Slash THIRD, Pierce FOURTH.
         [3, 2, 0, 1]
@@ -641,6 +641,7 @@ fn rank_unlocked_floors(
             };
             let is_red_mist_stage = target_stage.is_some_and(|s| s.id.id == 50009);
             let is_xiao_stage = target_stage.is_some_and(|s| s.id.id == 50013);
+            let is_yan_stage = target_stage.is_some_and(|s| s.id.id == 50014);
             let is_black_silence_stage = target_stage.is_some_and(|s| s.id.id == 60003);
             let is_distorted_ensemble_stage = target_stage.is_some_and(|s| s.id.id == 60004);
             let boss_counter_bonus = if is_red_mist_stage {
@@ -651,6 +652,13 @@ fn rank_unlocked_floors(
                     Sephirah::Binah => 480.0,
                     // Netzach provides 3rd-floor sustain fallback.
                     Sephirah::Netzach => 60.0,
+                    _ => 0.0,
+                }
+            } else if is_yan_stage {
+                match f {
+                    Sephirah::Gebura => 480.0, // Red Mist + Myo's Prowess shreds Distorted Yan hands and skips Repair loop
+                    Sephirah::Yesod => 360.0,
+                    Sephirah::Binah => 200.0,
                     _ => 0.0,
                 }
             } else if is_xiao_stage {
@@ -1970,19 +1978,29 @@ fn score_key_page(
         // Ranged exhaust pages can run dry on longer multi-wave/Boss fights unless backed by strong sustain
         s -= 2.5;
     }
-    if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004)) {
+    if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209003 | 209004)) {
         match kp.id.id {
-            250035 => s += if target.stage_id == Some(208004) { 280.0 } else { 150.0 }, // Purple Tear
+            250035 => s += if matches!(target.stage_id, Some(208004 | 209003)) { 280.0 } else { 150.0 }, // Purple Tear
             250036 => s += if target.stage_id == Some(208004) { 250.0 } else { 145.0 }, // Xiao
             250051 => s += if target.stage_id == Some(208004) { 230.0 } else { 115.0 }, // Yan (The Messenger)
             250023 => s += if target.stage_id == Some(208004) { 210.0 } else { 110.0 }, // Nikolai
-            250026 if target.stage_id == Some(208004) => s -= 250.0, // Exclude Rudolph on 208004 so PT+Xiao+Yan+Nikolai fill all 4 slots
-            250015 if matches!(target.stage_id, Some(207005 | 209004)) => s += 70.0, // Esther
-            250024 if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209004)) => s -= 500.0, // Keep Myo as Myongest donor
+            250026 if matches!(target.stage_id, Some(208004 | 209003)) => s -= 250.0, // Exclude Rudolph on 208004/209003
+            250015 if matches!(target.stage_id, Some(207005 | 209003 | 209004)) => s += 70.0, // Esther
+            250024 if matches!(target.stage_id, Some(206005 | 207005 | 208004 | 209003 | 209004)) => s -= 500.0, // Keep Myo as Myongest donor
             _ => {}
         }
-    } else if matches!(target.stage_id, Some(70001 | 70002 | 70003 | 70004 | 70008)) {
+    } else if matches!(target.stage_id, Some(50014 | 70001 | 70002 | 70003 | 70004 | 70006 | 70007 | 70008 | 70009)) {
         match target.stage_id {
+            Some(50014) => match kp.id.id {
+                250022 => s += 300.0, // Red Mist (Gebura)
+                250035 => s += 260.0, // Purple Tear
+                250051 => s += 220.0, // Yan
+                250023 => s += 210.0, // Nikolai
+                250024 => s -= 500.0, // Reserve Myo as Myo's Prowess donor for Red Mist!
+                250026 => s -= 250.0, // Avoid Speed-I Rudolph
+                256001 => s -= 200.0,
+                _ => {}
+            },
             Some(70001) => match kp.id.id {
                 // Malkuth / Philip (Asiyah): reserve PT & Nikolai for Hod (70003), Red Mist/Myo for Yesod (70002)/donor.
                 250036 => s += 260.0, // Xiao (Burn/Power-null powerhouse)
@@ -2001,6 +2019,40 @@ fn score_key_page(
             },
             Some(70002) => match kp.id.id {
                 250023 | 250035 => s -= 500.0, // Reserve Nikolai & Purple Tear for Hod (70003) Greta!
+                250024 => s -= 500.0,          // Reserve Myo as Myo's Prowess donor!
+                240001 => s -= 300.0,          // Avoid Yujin (67/268 HP fragile)
+                255001 => s -= 300.0,          // Avoid Yae (innate Madness)
+                250026 => s -= 250.0,          // Avoid Speed-I Rudolph on Yesod/Eileen
+                256001 => s -= 200.0,          // Avoid Bayard (Vulnerable 3 self-sabotage)
+                260004 => s += 220.0,          // Olivier
+                252001 => s += 190.0,          // Allen
+                243005 => s += 160.0,          // Dong-hwan
+                250025 => s += 150.0,          // Maxim
+                _ => {}
+            },
+            Some(70006) => match kp.id.id {
+                250022 => s += 300.0, // Gebura Red Mist
+                250024 => s -= 500.0, // Reserve Myo as Myo's Prowess donor for Red Mist!
+                240001 => s -= 220.0, // Avoid Yujin (67/268 HP fragile against Tanya)
+                _ => {}
+            },
+            Some(70007) => match kp.id.id {
+                240001 => s -= 300.0, // Avoid Yujin (67/268 HP fragile against Jae-heon)
+                255001 => s -= 250.0, // Avoid Yae (innate Madness)
+                _ => {}
+            },
+            Some(70009) => match kp.id.id {
+                250026 => s -= 250.0, // Avoid Speed-I Rudolph on Pluto
+                256001 => s -= 200.0, // Avoid Bayard (Vulnerable 3)
+                240001 => s -= 300.0, // Avoid Yujin
+                255001 => s -= 300.0, // Avoid Yae (innate Madness)
+                260005 => s += 260.0, // Argalia (top damage + Ranged immune + Nuovo Fabric)
+                260011 => s += 230.0, // Tanya (Guts + Nuovo Fabric)
+                260008 => s += 210.0, // Greta (121 HP + Nuovo Fabric)
+                260013 => s += 200.0, // Elena
+                260012 => s += 190.0, // Jae-heon
+                260009 => s += 175.0, // Bremen
+                260010 => s += 175.0, // Oswald
                 _ => {}
             },
             Some(70003) => match kp.id.id {
@@ -2042,10 +2094,10 @@ fn score_key_page(
             },
             _ => {}
         }
-    } else if matches!(target.stage_id, Some(210009 | 60003 | 60004)) {
+    } else if matches!(target.stage_id, Some(210006 | 210009 | 60003 | 60004)) {
         match target.stage_id {
-            Some(210009) => match kp.id.id {
-                // Keter Realization - Silent Girl: PT (Myongest) + Xiao + Yan + Nikolai (4 assistants alongside fixed Angela).
+            Some(210006 | 210009) => match kp.id.id {
+                // Keter Realization - Heart of Aspiration / Silent Girl: PT (Myongest) + Xiao + Yan + Nikolai (4 assistants alongside fixed Angela).
                 250035 => s += 280.0, // Purple Tear
                 250036 => s += 250.0, // Xiao
                 250051 => s += 230.0, // Yan
@@ -2552,9 +2604,9 @@ fn pick_best_passives(
         return (Vec::new(), Vec::new(), Vec::new());
     }
 
-    let is_group_a_realization = matches!(stage_id, Some(206005 | 207005 | 208004 | 209004));
-    let is_group_b_ensemble = matches!(stage_id, Some(70001 | 70002 | 70003 | 70004 | 70008));
-    let is_group_c_endgame = matches!(stage_id, Some(210009 | 60003 | 60004));
+    let is_group_a_realization = matches!(stage_id, Some(206005 | 207005 | 208004 | 209003 | 209004));
+    let is_group_b_ensemble = matches!(stage_id, Some(50014 | 70001 | 70002 | 70003 | 70004 | 70006 | 70007 | 70008 | 70009));
+    let is_group_c_endgame = matches!(stage_id, Some(210006 | 210009 | 60003 | 60004));
     let allow_dual_sustain = allow_dual_sustain || is_group_a_realization || is_group_b_ensemble || is_group_c_endgame;
 
     let kp_has_innate_power = kp
@@ -2700,6 +2752,30 @@ fn pick_best_passives(
                                 }
                             }
                         }
+                        Some(209003) => {
+                            if matches!(pd.id.id, 255004 | 250026 | 256001 | 255001) {
+                                val -= 500.0; // Ban Madness, Rudolph's Survivor, Offensive Position, Smoke Overflow on Blue Star
+                            } else if kp.id.id == 250035 {
+                                match pd.id.id {
+                                    250322 => val += 260.0, // The Strongest (Myongest PT Guard)
+                                    250024 => val += 260.0, // Myo's Prowess
+                                    240015 => val += 140.0, // Mind Hauler (BP==0 at round end = instant death)
+                                    241002 => val += 85.0,  // Liquified Flesh (+1 Guard)
+                                    220004 => val += 75.0,  // Your Shield (+1 Def)
+                                    240016 => val += 35.0,
+                                    _ => {}
+                                }
+                            } else {
+                                match pd.id.id {
+                                    240015 => val += 150.0, // Mind Hauler mandatory across all 4 allies on Blue Star
+                                    250001 => val += 65.0,  // Fervor
+                                    241002 => val += 55.0,  // Liquified Flesh
+                                    220004 => val += 50.0,  // Your Shield
+                                    240016 => val += 30.0,
+                                    _ => {}
+                                }
+                            }
+                        }
                         Some(209004) => {
                             if kp.id.id == 250035 {
                                 if pd.id.id == 250322 {
@@ -2756,9 +2832,88 @@ fn pick_best_passives(
                                 }
                             }
                         }
+                        Some(50014) => {
+                            if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026 | 200010) {
+                                val -= 500.0;
+                            } else if kp.id.id == 250022 {
+                                match pd.id.id {
+                                    250024 => val += 240.0, // Myo's Prowess on Red Mist
+                                    240016 => val += 90.0,  // Health Hauler
+                                    240015 => val += 80.0,  // Mind Hauler
+                                    250001 => val += 60.0,  // Fervor
+                                    _ => {}
+                                }
+                            } else {
+                                match pd.id.id {
+                                    240016 => val += 90.0,
+                                    240015 => val += 80.0,
+                                    250001 => val += 60.0,
+                                    _ => {}
+                                }
+                            }
+                        }
                         Some(70002) => {
-                            if matches!(pd.id.id, 250023 | 250223) {
-                                val -= 500.0; // Reserve Nikolai (277) donor for Hod (70003) Greta!
+                            if matches!(pd.id.id, 250023 | 250223 | 255004 | 255001 | 256001 | 250026 | 200010) {
+                                val -= 500.0; // Reserve Nikolai donor for 70003; ban Madness/Smoke Overflow/Offensive Position/Rudolph/Hook
+                            } else {
+                                match pd.id.id {
+                                    250024 => val += 220.0, // Myo's Prowess
+                                    240016 => val += 120.0, // Health Hauler
+                                    240015 => val += 95.0,  // Mind Hauler
+                                    250001 => val += 60.0,  // Fervor
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(70006) => {
+                            if matches!(pd.id.id, 255004 | 255001 | 256001) {
+                                val -= 500.0;
+                            } else if kp.id.id == 250022 {
+                                match pd.id.id {
+                                    250024 => val += 240.0, // Myo's Prowess on Red Mist
+                                    240016 => val += 85.0,  // Health Hauler
+                                    240015 => val += 70.0,  // Mind Hauler
+                                    250001 => val += 55.0,  // Fervor
+                                    _ => {}
+                                }
+                            } else {
+                                match pd.id.id {
+                                    240016 => val += 85.0,
+                                    240015 => val += 70.0,
+                                    250001 => val += 55.0,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(70007) => {
+                            if matches!(pd.id.id, 255004 | 255001 | 256001 | 200010) {
+                                val -= 500.0; // Ban Madness/Smoke Overflow/Offensive Position/Hook on Jae-heon
+                            } else {
+                                match pd.id.id {
+                                    240016 => val += 95.0, // Health Hauler
+                                    240015 => val += 85.0, // Mind Hauler
+                                    241202 => val += 95.0, // Corpse Cleanup fallback sustain
+                                    221001 => val += 90.0, // Keeping in Stride fallback sustain
+                                    250007 => val += 75.0, // Grit
+                                    220004 => val += 70.0, // Your Shield
+                                    250001 => val += 60.0, // Fervor
+                                    241002 => val += 45.0,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Some(70009) => {
+                            if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026) {
+                                val -= 500.0;
+                            } else {
+                                match pd.id.id {
+                                    240016 => val += 120.0, // Health Hauler (mandatory on Pluto)
+                                    240015 => val += 90.0,  // Mind Hauler
+                                    221001 => val += 95.0,  // Keeping in Stride fallback sustain
+                                    241202 => val += 90.0,  // Corpse Cleanup fallback sustain
+                                    250001 => val += 60.0,  // Fervor
+                                    _ => {}
+                                }
                             }
                         }
                         Some(70003) => {
@@ -2837,7 +2992,7 @@ fn pick_best_passives(
                         val -= 500.0; // Ban Madness, Rudolph's Survivor, Offensive Position, Smoke Overflow
                     }
                     match stage_id {
-                        Some(210009) => {
+                        Some(210006 | 210009) => {
                             if kp.id.id == 250035 {
                                 match pd.id.id {
                                     250322 => val += 260.0, // The Strongest (Myongest PT)
@@ -3663,14 +3818,14 @@ fn build_optimal_deck(
         .collect();
 
     let is_gebura_red_mist =
-        matches!(target.stage_id, Some(206005 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
+        matches!(target.stage_id, Some(206005 | 50014 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
     let is_hokma_pt_guard =
-        matches!(target.stage_id, Some(208004 | 209004 | 210009 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5;
+        matches!(target.stage_id, Some(208004 | 209003 | 209004 | 210006 | 210009 | 60003 | 60004 | 70007)) && kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5;
     let is_binah_pt_blunt =
-        matches!(target.stage_id, Some(208004 | 210009)) && kp.is_some_and(|k| k.id.id == 250035) && bias.blunt_w >= 2.5;
+        matches!(target.stage_id, Some(208004 | 210006 | 210009)) && kp.is_some_and(|k| k.id.id == 250035) && bias.blunt_w >= 2.5;
     let is_binah_pt_slash =
-        matches!(target.stage_id, Some(208004 | 210009)) && kp.is_some_and(|k| k.id.id == 250035) && bias.slash_w >= 2.5;
-    let is_binah_sing = matches!(target.stage_id, Some(208004 | 210009))
+        matches!(target.stage_id, Some(208004 | 210006 | 210009)) && kp.is_some_and(|k| k.id.id == 250035) && bias.slash_w >= 2.5;
+    let is_binah_sing = matches!(target.stage_id, Some(208004 | 210006 | 210009))
         && kp.is_some_and(|k| matches!(k.id.id, 250036 | 250051));
     let is_group_a_seeded = is_gebura_red_mist
         || is_hokma_pt_guard
@@ -3988,7 +4143,7 @@ fn build_deck_candidate(
         3
     };
     let is_gebura_red_mist =
-        matches!(target.stage_id, Some(206005 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
+        matches!(target.stage_id, Some(206005 | 50014 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
     let is_chesed_final = target.stage_id == Some(207005);
     let is_hod_greta = target.stage_id == Some(70003);
     let is_malkuth_philip = target.stage_id == Some(70001);
