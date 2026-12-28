@@ -2903,15 +2903,14 @@ fn pick_best_passives(
                             }
                         }
                         Some(70009) => {
-                            if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026) {
-                                val -= 500.0;
+                            if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026 | 241002) {
+                                val -= 500.0; // Ban Liquified Flesh too so Phase-1 Shades don't copy +1 Def Power!
                             } else {
                                 match pd.id.id {
-                                    240016 => val += 120.0, // Health Hauler (mandatory on Pluto)
-                                    240015 => val += 90.0,  // Mind Hauler
-                                    221001 => val += 95.0,  // Keeping in Stride fallback sustain
-                                    241202 => val += 90.0,  // Corpse Cleanup fallback sustain
-                                    250001 => val += 60.0,  // Fervor
+                                    240016 => val += 220.0, // Health Hauler (must beat Keeping in Stride for max_sustain=2)
+                                    240015 => val += 150.0, // Mind Hauler
+                                    250001 => val += 90.0,  // Fervor
+                                    221001 => val += 40.0,  // Keeping in Stride fallback sustain only
                                     _ => {}
                                 }
                             }
@@ -3628,7 +3627,7 @@ fn score_combat_page(
                 total += 16.0;
             }
         }
-        Some(208004 | 209004 | 210009 | 60003 | 60004) if kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5 => {
+        Some(208004 | 209004 | 210006 | 210009 | 60003 | 60004) if kp.is_some_and(|k| k.id.id == 250035) && bias.block_w >= 2.5 => {
             // Blockma staples for Purple Tear Guard Stance on Binah/Hokma Realizations.
             let guard_dice: Vec<f32> = card
                 .dice
@@ -3710,6 +3709,37 @@ fn score_combat_page(
                 505004 => total += 24.0, // Will of the Prescript
                 608014 => total += 22.0, // Graze the Grass (0-cost Charge+Light)
                 603007 if !kp.is_some_and(|k| k.id.id == 250025) => total -= 25.0, // Never give dead Energy Conversion to non-Charge Hana Fixers!
+                _ => {}
+            }
+        }
+        Some(70009) => {
+            match card.id.id {
+                // Keep Phase-1 Shades & Phase-2 Pluto DPS brisk: avoid Iron Wall/Sturdy Defense turtle stalemates and Xiao-only 610008.
+                610008 if !kp.is_some_and(|k| k.id.id == 250036) => total -= 500.0,
+                601012 => total -= 80.0, // Iron Wall
+                601004 => total -= 60.0, // Sturdy Defense
+                611007 => total += 35.0, // The Will of the City
+                605007 => total += 35.0, // Multislash
+                614005 => total += 30.0, // Final Stroke
+                605004 => total += 30.0, // Somber Procuration
+                613004 => total += 30.0, // Furusiyya
+                608014 => total += 25.0, // Graze the Grass
+                616003 => total += 25.0, // Faultless Strike
+                505004 => total += 25.0, // Will of the Prescript
+                _ => {}
+            }
+        }
+        Some(210006) => {
+            match card.id.id {
+                601004 => total += 36.0, // Sturdy Defense (+2 draw + strong Block)
+                610002 => total += 34.0, // Bi An
+                611007 => total += 32.0, // The Will of the City
+                611006 => total += 30.0, // Blind Faith (Beats of Aspiration & LungBuf1 counter)
+                605007 => total += 26.0, // Multislash
+                610010 => total += 24.0, // Fiery Dragon Slash
+                608004 if kp.is_some_and(|k| k.id.id == 250023) => total += 45.0, // Disposal on Nikolai
+                603007 if kp.is_some_and(|k| matches!(k.id.id, 250023 | 250035)) => total += 30.0,
+                603007 if !kp.is_some_and(|k| matches!(k.id.id, 250023 | 250035)) => total -= 25.0,
                 _ => {}
             }
         }
@@ -4553,6 +4583,32 @@ fn build_deck_candidate(
             (610010, 1), // Fiery Dragon Slash
         ];
         for (cid, want) in nikolai_hokma_seed {
+            if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
+                let max_c = want.min(c.rarity.max_deck_copies());
+                while deck.len() < 9
+                    && in_deck.get(&c.id).copied().unwrap_or(0) < max_c
+                    && (theorycraft_all || available_cards.get(&c.id).copied().unwrap_or(0) > 0)
+                {
+                    take_card(c, &mut deck, &mut in_deck, available_cards, &mut light_sum, &mut draw_sum, &mut cost_sum, &mut econ_count);
+                    if c.cost >= 3 { high_cost_count += 1; }
+                    if c.cost >= 4 { four_cost_count += 1; }
+                    if c.effective_mechanics().draw_cards > 0.0 { draw_cards_in_deck += 1; }
+                    if is_charge_generator_card(c) { charge_gens_in_deck += 1; charge_gen_cards += 1; }
+                    if is_charge_spender_card(c) { charge_spenders_in_deck += 1; }
+                }
+            }
+        }
+    } else if target.stage_id == Some(210006) && kp.is_some_and(|k| k.id.id == 250023) {
+        let nikolai_heart_seed: [(i32, usize); 7] = [
+            (608004, 1), // Disposal (shreds Heart block dice / nukes staggered Heart)
+            (608014, 2), // Graze the Grass
+            (611007, 2), // The Will of the City
+            (506006, 1), // Leap
+            (608015, 1), // Concentration
+            (603007, 1), // Energy Conversion
+            (611006, 1), // Blind Faith
+        ];
+        for (cid, want) in nikolai_heart_seed {
             if let Some(&(c, _)) = eligible.iter().find(|(c, _)| c.id.id == cid) {
                 let max_c = want.min(c.rarity.max_deck_copies());
                 while deck.len() < 9
