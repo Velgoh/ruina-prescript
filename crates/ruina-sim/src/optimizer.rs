@@ -299,6 +299,9 @@ pub fn optimize_floor_squad(
                 || (target.stage_id == Some(207005)
                     && seph == Sephirah::Chesed
                     && lib.unit_index == 0);
+            let prefer_pluto_carry = target.stage_id == Some(70009)
+                && seph == Sephirah::Hokma
+                && lib.unit_index == 0;
             if let Some((best_b, _, _)) = candidate_books
                 .iter()
                 .find(|(b, kp, _)| {
@@ -311,6 +314,14 @@ pub fn optimize_floor_squad(
                     candidate_books.iter().find(|(b, kp, _)| {
                         prefer_purple_tear
                             && b.book_id.id == 250035
+                            && !locked_instances.contains(&b.instance_id)
+                            && can_unit_equip_key_page(kp, seph, lib.unit_index)
+                    })
+                })
+                .or_else(|| {
+                    candidate_books.iter().find(|(b, kp, _)| {
+                        prefer_pluto_carry
+                            && b.book_id.id == 260011
                             && !locked_instances.contains(&b.instance_id)
                             && can_unit_equip_key_page(kp, seph, lib.unit_index)
                     })
@@ -2046,13 +2057,11 @@ fn score_key_page(
                 256001 => s -= 200.0, // Avoid Bayard (Vulnerable 3)
                 240001 => s -= 300.0, // Avoid Yujin
                 255001 => s -= 300.0, // Avoid Yae (innate Madness)
-                260005 => s += 260.0, // Argalia (top damage + Ranged immune + Nuovo Fabric)
-                260011 => s += 230.0, // Tanya (Guts + Nuovo Fabric)
-                260008 => s += 210.0, // Greta (121 HP + Nuovo Fabric)
-                260013 => s += 200.0, // Elena
-                260012 => s += 190.0, // Jae-heon
-                260009 => s += 175.0, // Bremen
-                260010 => s += 175.0, // Oswald
+                260011 => s += 260.0, // Tanya (Guts + Nuovo Fabric + Speed III; routed to Unit 0 Hokma)
+                260005..=260010 | 260012..=260013 => s -= 260.0, // Avoid Nuovo Fabric on cloned assistants
+                260001..=260004 => s += 210.0, // Olivier/Hana/Mirinae/Harold (fast non-Nuovo Fabric)
+                250015 | 250016 | 250017 | 250025 => s += 190.0, // Esther/Hubert/Gloria/Kalo
+                250002 | 250010 | 250018 | 250021 => s += 160.0, // Fast offensive non-Nuovo Fabric backups
                 _ => {}
             },
             Some(70003) => match kp.id.id {
@@ -2903,8 +2912,22 @@ fn pick_best_passives(
                             }
                         }
                         Some(70009) => {
-                            if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026 | 241002) {
-                                val -= 500.0; // Ban Liquified Flesh too so Phase-1 Shades don't copy +1 Def Power!
+                            if kp.id.id == 260011 {
+                                if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026) {
+                                    val -= 500.0;
+                                } else {
+                                    match pd.id.id {
+                                        240016 => val += 220.0, // Health Hauler
+                                        240015 => val += 170.0, // Mind Hauler
+                                        220004 => val += 140.0, // Your Shield (+1 Def Power; Hokma is never cloned)
+                                        241002 => val += 130.0, // Liquified Flesh (+1 Def Power; Hokma is never cloned)
+                                        250001 => val += 110.0, // Fervor
+                                        221001 => val += 60.0,  // Keeping in Stride
+                                        _ => {}
+                                    }
+                                }
+                            } else if matches!(pd.id.id, 255004 | 255001 | 256001 | 250026 | 241002 | 220004) {
+                                val -= 500.0; // Ban Def-Power passives so Phase-1 Shades don't copy them!
                             } else {
                                 match pd.id.id {
                                     240016 => val += 220.0, // Health Hauler (must beat Keeping in Stride for max_sustain=2)
@@ -3713,20 +3736,35 @@ fn score_combat_page(
             }
         }
         Some(70009) => {
-            match card.id.id {
-                // Keep Phase-1 Shades & Phase-2 Pluto DPS brisk: avoid Iron Wall/Sturdy Defense turtle stalemates and Xiao-only 610008.
-                610008 if !kp.is_some_and(|k| k.id.id == 250036) => total -= 500.0,
-                601012 => total -= 80.0, // Iron Wall
-                601004 => total -= 60.0, // Sturdy Defense
-                611007 => total += 35.0, // The Will of the City
-                605007 => total += 35.0, // Multislash
-                614005 => total += 30.0, // Final Stroke
-                605004 => total += 30.0, // Somber Procuration
-                613004 => total += 30.0, // Furusiyya
-                608014 => total += 25.0, // Graze the Grass
-                616003 => total += 25.0, // Faultless Strike
-                505004 => total += 25.0, // Will of the Prescript
-                _ => {}
+            if kp.is_some_and(|k| k.id.id == 260011) {
+                match card.id.id {
+                    // Hokma (Unit 0, never cloned): Blockma + Lean, Bloody Wings deflect carry.
+                    610008 => total -= 500.0,
+                    610002 => total += 48.0, // Bi An
+                    601004 => total += 42.0, // Sturdy Defense
+                    601012 => total += 28.0, // Iron Wall
+                    611007 => total += 35.0, // The Will of the City
+                    608014 => total += 25.0, // Graze the Grass
+                    613004 => total += 28.0, // Furusiyya
+                    616003 => total += 28.0, // Faultless Strike
+                    _ => {}
+                }
+            } else {
+                match card.id.id {
+                    // Keep Phase-1 Shades & Phase-2 Pluto DPS brisk: avoid Iron Wall/Sturdy Defense turtle stalemates and Xiao-only 610008.
+                    610008 if !kp.is_some_and(|k| k.id.id == 250036) => total -= 500.0,
+                    601012 => total -= 80.0, // Iron Wall
+                    601004 => total -= 60.0, // Sturdy Defense
+                    611007 => total += 35.0, // The Will of the City
+                    605007 => total += 35.0, // Multislash
+                    614005 => total += 30.0, // Final Stroke
+                    605004 => total += 30.0, // Somber Procuration
+                    613004 => total += 30.0, // Furusiyya
+                    608014 => total += 25.0, // Graze the Grass
+                    616003 => total += 25.0, // Faultless Strike
+                    505004 => total += 25.0, // Will of the Prescript
+                    _ => {}
+                }
             }
         }
         Some(210006) => {
