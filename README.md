@@ -28,7 +28,7 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 ## Installation
 
-1. Download `RuinaCompanion-v1.1.0-win64.zip` from [Releases](https://github.com/Velgoh/ruina-prescript/releases/latest).
+1. Download `RuinaCompanion-v1.2.0-win64.zip` from [Releases](https://github.com/Velgoh/ruina-prescript/releases/latest).
 2. Extract `RuinaCompanion.exe` to any folder (no installer required).
 3. Run `RuinaCompanion.exe`.
 
@@ -48,13 +48,13 @@ Works completely standalone with zero game mods installed. Optionally pairs with
 
 `ruina-prescript` runs 100% standalone via disk save writes (`Apply & Launch Game`).
 
-If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `1.1.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
+If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside *Library of Ruina*, `ruina-prescript` connects over `127.0.0.1:47291` to show active battle state and enable **Apply Live (No Restart)** while on the Library Hub or Invitation prep screen. Confirm the status badge reads **AUTO-MOD LIVE** (bridge version `1.2.0`). For bug reports, attach `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` (and `autobattle.prev.log` if the issue happened in the previous session).
 
 ---
 
 ## Troubleshooting
 
-- **`MOD OUTDATED` badge:** Re-install `RuinaCompanionBridge-v1.1.0.zip` via `install.ps1` so both companion and bridge match version `1.1.0`.
+- **`MOD OUTDATED` badge:** Re-install `RuinaCompanionBridge-v1.2.0.zip` via `install.ps1` so both companion and bridge match version `1.2.0`.
 - **Game path not found:** Confirm *Library of Ruina* has been launched once via Steam so `libraryfolders.vdf` is populated.
 - **Logs:** Current session logs live at `%LOCALAPPDATA%\ruina-companion\logs\autobattle.log` and rotate at 2 MB to `autobattle.prev.log`.
 
@@ -63,7 +63,7 @@ If you also install [ruina-proxy](https://github.com/Velgoh/ruina-proxy) inside 
 ## Known Limitations
 
 - **Steam Cloud Timing:** Closing *Library of Ruina* too quickly before or after a manual exit can cause Steam Cloud to sync an older save timestamp; the app waits for the process to exit before writing `save_slot_N.dat`.
-- **Chapter 6-7 & Endgame Coverage:** Tested live across all 10 Floor Realizations (including *Keter Realization — Silent Girl*), the full *Reverberation Ensemble*, *The Black Silence*, and the *Distorted Reverberation Ensemble*, plus multi-stance *Purple Tear* decks (`deck2`..`deck4`) and locked Patrons (`Binah`, `The Red Mist`, `The Black Silence`).
+- **Full-Game Coverage (`133/133` Ch.1–Ch.7):** Verified live across all **133 playable stages** (`UNVERIFIED_ITEMS = 0`) — every Story Reception and General Invitation, all Ch.1–Ch.7 Abnormalities, all 10 Floor Realizations (including *Keter Realization — Silent Girl*), the full *Reverberation Ensemble*, *The Black Silence*, and the *Distorted Reverberation Ensemble*, plus multi-stance *Purple Tear* decks (`deck2`..`deck4`) and locked Patrons (`Binah`, `The Red Mist`, `The Black Silence`).
 - **Passive Attribution Rules:** Donor books already equipped on pinned librarians remain locked; cross-floor borrowing skips locked Patrons and *Purple Tear* backup stances.
 
 ---

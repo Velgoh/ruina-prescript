@@ -2212,6 +2212,13 @@ fn score_key_page(
         if innate_dot {
             s -= 500.0; // Never equip Crying Children (Plumed Escutcheon reflects Burn onto Little Red!) or innate DoT pages
         }
+        match kp.id.id {
+            240009 => s += 95.0, // Emma: 80/42, 2 Speed Dice, Pierce Endure, +1 Blunt + +1 All Power on 3-cost
+            240005 => s += 55.0, // Weighty Puppet: 79/41, 2 Speed Dice, Blunt BP Endure + +1 Blunt Power
+            240019 => s += 45.0, // Rose: 87/43, 2 Speed Dice, Blunt HP + Slash BP Endure
+            240023..=240026 => s -= 35.0, // Avoid dead Smoke-only passives when no Smoke cards are equipped
+            _ => {}
+        }
     }
     s
 }
@@ -2638,7 +2645,7 @@ fn pick_best_passives(
     let is_group_a_realization = matches!(stage_id, Some(206005 | 207005 | 208004 | 209003 | 209004));
     let is_group_b_ensemble = matches!(stage_id, Some(50014 | 70001 | 70002 | 70003 | 70004 | 70006 | 70007 | 70008 | 70009));
     let is_group_c_endgame = matches!(stage_id, Some(210006 | 210009 | 60003 | 60004));
-    let allow_dual_sustain = allow_dual_sustain || is_group_a_realization || is_group_b_ensemble || is_group_c_endgame;
+    let allow_dual_sustain = allow_dual_sustain || stage_id == Some(206001) || is_group_a_realization || is_group_b_ensemble || is_group_c_endgame;
 
     let kp_has_innate_power = kp
         .passives
@@ -3170,8 +3177,10 @@ fn pick_best_passives(
                         val -= 250.0; // Avoid DoT passives that reflect Burn onto Red or kill-steal Wolf into Red rage
                     }
                     match pd.id.id {
-                        220004 => val += 45.0, // Your Shield
-                        241002 => val += 45.0, // Liquified Flesh
+                        240015 => val += 110.0, // Mind Hauler (cost 4): mandatory BP sustain vs Howl & Bullet Shower
+                        240016 => val += 65.0,  // Health Hauler (cost 4): pair with Mind Hauler (4+4=8)
+                        240003 => val += 25.0,  // Respiration (cost 2): +1 Light at 0 Light (FloorLevel 1 has no Emo 2+ refills)
+                        220004 => val += 55.0,  // Your Shield (cost 2): +1 Def Power fallback 2-cost slot
                         _ => {}
                     }
                 }
@@ -3779,16 +3788,25 @@ fn score_combat_page(
         Some(206001) => {
             match card.id.id {
                 506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
-                508011 => total -= 30.0,  // Avoid 1-die Fierce Charge vs Wolf
+                508011 => total -= 35.0,  // Avoid 1-die Fierce Charge vs Wolf
                 408002 => total -= 260.0, // Avoid Sparking Spear (inflicts Burn onto Wolf!)
-                506001 => total += 36.0,  // Rip Space (burst Wolf & answer Howl/Bullet Shower)
-                505004 => total += 30.0,  // Will of the Prescript (high Mass-Sum + Draw 3)
-                502003 => total += 32.0,  // Repressed Flesh (high Mass-Sum + Block + Draw)
-                505002 => total += 22.0,  // Undertake Prescript
-                505001 => total += 22.0,  // To Where the Prescript Points
-                502006 => total += 22.0,  // Creak
-                502007 => total += 20.0,  // Puppet Blockade mitigation
-                506007 => total += 14.0,  // Energy Cycle
+                506001 => total -= 25.0,  // Avoid Rip Space (2-4, 3-6 loses Howl/#901808 without 10 Charge)
+                506007 => total -= 12.0,  // Avoid Energy Cycle ([On Hit] Light fails vs Wolf Guard/Counter; use [On Use] Light)
+                406007 => total -= 24.0,  // Avoid 1-die Rules of the Backstreets; favor defensive [On Use] econ cards
+                502004 => total += 62.0,  // Heavy Peaks (c3: Draw 1 + 4-8 Block + 5-16 Blunt + Feeble/Disarm/Bind)
+                502003 => total += 58.0,  // Repressed Flesh (c3: Draw 1 + 4-7 Block, 4-9, 4-9 Blunt)
+                505004 => total += 58.0,  // Will of the Prescript (c3: Singleton Draw 3 + high Mass-Sum)
+                502002 => total += 52.0,  // Manikin (c2: 4-8 Block, 3-9 Evade, 4-8 Blunt Disarm — shuts down #901808!)
+                502006 => total += 38.0,  // Creak (c2: 5-8, 3-7 Blunt, 4-6 Block)
+                505001 => total += 30.0,  // To Where the Prescript Points (c2 Singleton +1 Power)
+                505002 => total += 28.0,  // Undertake Prescript (c2 Singleton +1 Power, 3 dice vs Bullet Shower)
+                505003 => total += 26.0,  // Execute (c2 Singleton +4 Power die 1: 7-9, 3-6)
+                502001 => total += 26.0,  // Automated Movement (c3: Haste 2 + Evade + Blunt)
+                503001 => total += 24.0,  // Sharp Nails (c3: Block + Blunt + Pierce +5 BP heal)
+                502005 => total += 38.0,  // Gigigig (c1: [On Use] +2 Light, 3-6 Block, 3-6 Blunt)
+                504005 => total += 34.0,  // Extract Fuel (c1: [On Use] +2 Light, 3-7 Pierce +2 HP, 2-6 Block)
+                502007 => total += 26.0,  // Puppet Blockade (c0: [On Use] +1 Light, 2-7 Block, 2-4 Blunt)
+                501007 => total += 22.0,  // To Overcome Crisis (c0: [On Use] Draw 1)
                 _ => {}
             }
             let cm = card.effective_mechanics();
@@ -3969,7 +3987,7 @@ fn build_optimal_deck(
         .filter_map(|id| db.passives.get(id))
         .collect();
 
-    let base_eligible: Vec<(&CombatPage, f32)> = db
+    let mut base_eligible: Vec<(&CombatPage, f32)> = db
         .combat_pages
         .values()
         .filter(|c| {
@@ -4007,6 +4025,38 @@ fn build_optimal_deck(
         })
         .map(|c| (c, score_combat_page(c, target, bias, mode, &passive_defs, kp)))
         .collect();
+    if target.stage_id == Some(206001) {
+        let non_dot: Vec<(&CombatPage, f32)> = base_eligible
+            .iter()
+            .copied()
+            .filter(|(c, _)| {
+                if c.id.id == 408002 {
+                    return false;
+                }
+                let cm = c.effective_mechanics();
+                let ls = c.script.to_ascii_lowercase();
+                let ld = c.script_desc.to_ascii_lowercase();
+                let has_dot = cm.burn_inflict > 0.0
+                    || cm.bleed_inflict > 0.0
+                    || ls.contains("burn")
+                    || ls.contains("bleed")
+                    || ld.contains("burn")
+                    || ld.contains("bleed")
+                    || c.dice.iter().any(|d| {
+                        let ds = d.script.to_ascii_lowercase();
+                        let dd = d.desc.to_ascii_lowercase();
+                        ds.contains("burn")
+                            || ds.contains("bleed")
+                            || dd.contains("burn")
+                            || dd.contains("bleed")
+                    });
+                !has_dot
+            })
+            .collect();
+        if non_dot.len() >= 9 {
+            base_eligible = non_dot;
+        }
+    }
 
     let is_gebura_red_mist =
         matches!(target.stage_id, Some(206005 | 50014 | 60003 | 60004)) && kp.is_some_and(|k| k.id.id == 250022);
@@ -4084,8 +4134,9 @@ fn build_optimal_deck(
         );
         let score_non = score_finished_deck(db, kp, &passive_defs, &base_eligible, &deck_non, false);
         let score_sing = score_finished_deck(db, kp, &passive_defs, &base_eligible, &deck_sing, true);
-        let force_binah_singleton = matches!(target.stage_id, Some(208004 | 70001))
-            && kp.is_some_and(|k| matches!(k.id.id, 250036 | 250051));
+        let force_binah_singleton = (matches!(target.stage_id, Some(208004 | 70001))
+            && kp.is_some_and(|k| matches!(k.id.id, 250036 | 250051)))
+            || target.stage_id == Some(206001);
         if score_sing > score_non || (force_binah_singleton && deck_sing.len() == 9) {
             *available_cards = avail_sing;
             return deck_sing;

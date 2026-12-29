@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.2.0 (2026-12-29)
+
+- **133/133 Full-Game Ch.1–Ch.7 Conquest (`UNVERIFIED_ITEMS = 0`):**
+  - Every playable stage in *Library of Ruina* — `43/43` Ch.1–Ch.5 Story & General Invitations, `31/31` Ch.1–Ch.5 Abnormalities & Asiyah/Tiphereth Realizations, and `59/59` Ch.6–Ch.7 receptions, realizations, and endgame gauntlets — is now verified in the real engine.
+  - Closed the final Briah/Ch.5 Abnormality lock: *Little Red Riding Hooded Mercenary (`206001`)* (`>= 2/3 WON`, authentic Ch.5 / Floor Lv1 bench masking).
+- **Stage-ID-Scoped Ch.5 Abnormality & Realization Builds:**
+  - *Little Red (`206001`)*: Enabled dual-sustain passive attribution with top-priority *Mind Hauler* (`#240015`) + *Respiration* (`#240003`) + *Your Shield* (`#220004`) (pairing *Health Hauler* when cost allows), favored sturdy 2-Speed-Die Ch.5 Key Pages (*Emma*, *Weighty Puppet*, *Rose*), banned *Crying Children* / innate-DoT Key Pages, and enforced Singleton Mass-defense decks.
+  - *King of Greed (`205003`)*, *Scarecrow (`207001`)*, *Hod Realization (`203005`)*, and *Netzach Realization (`204005`)*: Stage-ID-scoped builds with *Overcharge* avoidance and Singleton draw/block pacing, plus authentic chapter/floor-level bench masking in `ruina-app`.
+- **Ch.6–Ch.7 Real-Save Hardening & Ch.2 Save Fix:**
+  - Stage-scoped optimizer tuning for *Blue Star* (`209003`), *Yan* (`50014`), *Eileen* (`70002`), *Tanya* (`70006`), *Jae-heon* (`70007`), *Pluto* (`70009`: *Tanya* Blockma carry + non-*Nuovo Fabric* assistants), and *Heart of Aspiration* (`210006`: Blockma / *Blind Faith* / *Disposal*).
+  - Fixed Ch.2 dangling donor-lock (`eq_to=0`) scrub normalization in `ruina-save`.
+- **Version Sync (`1.2.0`):** Updated workspace package version and `EXPECTED_BRIDGE_VERSION` to `1.2.0` (paired with `RuinaCompanionBridge-v1.2.0.zip`); handshake unit tests accept `1.2.0` and reject `1.1.0`, `1.0.0`, `0.3.0`, `0.2.0`, and `0.1.0`.
+
 ## v1.1.0 (2026-12-28)
 
 - **100% Endgame Conquest (All 10 Floor Realizations, Full Ensemble, Keter, Black Silence & Distorted Ensemble):**
