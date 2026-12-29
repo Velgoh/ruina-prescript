@@ -47,6 +47,50 @@ fn mask_snapshot_to_chapter(
 ) -> SaveSnapshot {
     let mut out = snap.clone();
     out.chapter = cap_chapter.min(snap.chapter);
+    if cap_chapter <= 5 {
+        let allowed_floors: &[Sephirah] = match cap_chapter {
+            i32::MIN..=1 => &[Sephirah::Keter, Sephirah::Malkuth],
+            2 => &[
+                Sephirah::Keter,
+                Sephirah::Malkuth,
+                Sephirah::Yesod,
+                Sephirah::Hod,
+            ],
+            3 => &[
+                Sephirah::Keter,
+                Sephirah::Malkuth,
+                Sephirah::Yesod,
+                Sephirah::Hod,
+                Sephirah::Netzach,
+            ],
+            4 => &[
+                Sephirah::Keter,
+                Sephirah::Malkuth,
+                Sephirah::Yesod,
+                Sephirah::Hod,
+                Sephirah::Netzach,
+                Sephirah::Tiphereth,
+            ],
+            _ => &[
+                Sephirah::Keter,
+                Sephirah::Malkuth,
+                Sephirah::Yesod,
+                Sephirah::Hod,
+                Sephirah::Netzach,
+                Sephirah::Tiphereth,
+                Sephirah::Gebura,
+                Sephirah::Chesed,
+            ],
+        };
+        out.opened_sephirah
+            .retain(|s| allowed_floors.contains(s));
+        let max_lv = cap_chapter.clamp(1, 5);
+        for f in out.floors.values_mut() {
+            if f.level > max_lv {
+                f.level = max_lv;
+            }
+        }
+    }
     out.owned_books.retain(|b| {
         db.key_pages
             .get(&b.book_id)
@@ -65,7 +109,7 @@ fn mask_snapshot_to_chapter(
     out
 }
 
-fn elevate_snapshot_floor_level(snap: &SaveSnapshot, level: i32) -> SaveSnapshot {
+fn set_snapshot_floor_level(snap: &SaveSnapshot, level: i32) -> SaveSnapshot {
     let mut out = snap.clone();
     let target = level.clamp(1, 6);
     for seph in &out.opened_sephirah {
@@ -76,9 +120,7 @@ fn elevate_snapshot_floor_level(snap: &SaveSnapshot, level: i32) -> SaveSnapshot
             mission_counts: HashMap::new(),
             units: vec![],
         });
-        if entry.level < target {
-            entry.level = target;
-        }
+        entry.level = target;
     }
     out
 }
@@ -422,7 +464,7 @@ fn main() -> Result<()> {
             active_snap = apply_budget_mode(&db, &active_snap);
         }
         if let Some(fl) = floor_level {
-            active_snap = elevate_snapshot_floor_level(&active_snap, fl);
+            active_snap = set_snapshot_floor_level(&active_snap, fl);
         }
         let stg = db
             .stages
@@ -1259,8 +1301,41 @@ mod tests {
         assert!(masked.unequipped_cards.contains_key(&LorId::vanilla(2004)));
         assert!(!masked.unequipped_cards.contains_key(&LorId::vanilla(2006)));
 
-        let elevated = elevate_snapshot_floor_level(&snap, 5);
+        let elevated = set_snapshot_floor_level(&snap, 5);
         assert_eq!(elevated.floors.get(&Sephirah::Keter).unwrap().level, 5);
+        let lowered = set_snapshot_floor_level(&elevated, 2);
+        assert_eq!(lowered.floors.get(&Sephirah::Keter).unwrap().level, 2);
+
+        let mut ch_snap = snap.clone();
+        ch_snap.opened_sephirah = vec![
+            Sephirah::Keter,
+            Sephirah::Malkuth,
+            Sephirah::Yesod,
+            Sephirah::Hod,
+            Sephirah::Netzach,
+            Sephirah::Tiphereth,
+            Sephirah::Gebura,
+            Sephirah::Chesed,
+            Sephirah::Binah,
+            Sephirah::Hokma,
+        ];
+        ch_snap.floors.insert(
+            Sephirah::Yesod,
+            ruina_save::FloorSaveState {
+                sephirah: Sephirah::Yesod,
+                level: 6,
+                progress: 0,
+                mission_counts: HashMap::new(),
+                units: vec![],
+            },
+        );
+        let m1 = mask_snapshot_to_chapter(&db, &ch_snap, 1);
+        assert_eq!(m1.opened_sephirah, vec![Sephirah::Keter, Sephirah::Malkuth]);
+        assert_eq!(m1.floors.get(&Sephirah::Yesod).unwrap().level, 1);
+        let m3 = mask_snapshot_to_chapter(&db, &ch_snap, 3);
+        assert!(m3.opened_sephirah.contains(&Sephirah::Netzach));
+        assert!(!m3.opened_sephirah.contains(&Sephirah::Tiphereth));
+        assert_eq!(m3.floors.get(&Sephirah::Yesod).unwrap().level, 3);
 
         db.drop_books.insert(
             LorId::vanilla(3006),

@@ -2191,6 +2191,9 @@ fn score_key_page(
             _ => {}
         }
     }
+    if matches!(target.stage_id, Some(203005 | 204005 | 205003 | 206001 | 207001)) && kp.id.id == 240001 {
+        s -= 450.0; // Avoid 67/268 HP Yujin on Ch.5 Realizations & high-burst Briah Abnos
+    }
     s
 }
 
@@ -3130,6 +3133,14 @@ fn pick_best_passives(
                         _ => {}
                     }
                 }
+                if matches!(stage_id, Some(203005 | 204005 | 205003 | 206001 | 207001)) {
+                    match pd.id.id {
+                        240016 => val += 110.0, // Health Hauler
+                        240015 => val += 100.0, // Mind Hauler
+                        240003 => val += 85.0,  // Respiration (+1 Light when ending round at 0 Light)
+                        _ => {}
+                    }
+                }
                 if val > 1.5 {
                     p_list.push(DonorPassiveEntry {
                         id: pd.id.clone(),
@@ -3716,6 +3727,50 @@ fn score_combat_page(
                 608004 if kp.is_some_and(|k| k.id.id == 250023) => total += 40.0, // Disposal on Nikolai
                 506006 | 608015 if kp.is_some_and(|k| k.id.id == 250023) => total += 32.0, // Leap / Concentration on Nikolai
                 701004 | 701007 => total += 16.0, // Hana staples (Divinatory Impact + Godspeed)
+                _ => {}
+            }
+        }
+        Some(205003) => {
+            match card.id.id {
+                506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
+                506001 => total += 34.0,  // Rip Space (big clash & Charge payoff)
+                505004 => total += 24.0,  // Will of the Prescript (strong draw)
+                504005 => total += 20.0,  // Repressed Flesh
+                _ => {}
+            }
+        }
+        Some(206001) => {
+            match card.id.id {
+                506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
+                508011 => total -= 30.0,  // Avoid 1-die Fierce Charge vs Wolf
+                506001 => total += 36.0,  // Rip Space (burst Wolf & answer Howl/Bullet Shower)
+                505004 => total += 24.0,  // Will of the Prescript (keep hand full under mass spam)
+                504005 => total += 20.0,  // Repressed Flesh
+                502007 => total += 18.0,  // Puppet Blockade mitigation
+                _ => {}
+            }
+        }
+        Some(207001) => {
+            match card.id.id {
+                506002 => total -= 200.0, // Never pick Overcharge
+                508011 => total -= 40.0,  // Avoid 1-die Fierce Charge vs 3-die Harvest Wisdom
+                505004 => total += 26.0,  // Will of the Prescript (prevent empty-hand stagger)
+                504005 => total += 24.0,  // Repressed Flesh (Block + Draw)
+                _ => {}
+            }
+            if card
+                .dice
+                .iter()
+                .any(|d| d.btype == BehaviourType::Def && d.max >= 6)
+            {
+                total += 36.0; // Farm Wisdom (901902) via high-roll Defense dice
+            }
+        }
+        Some(203005 | 204005) => {
+            match card.id.id {
+                506002 => total -= 200.0, // Never pick Overcharge in 4-phase Realizations
+                505004 => total += 24.0,  // Will of the Prescript
+                504005 => total += 20.0,  // Repressed Flesh
                 _ => {}
             }
         }
