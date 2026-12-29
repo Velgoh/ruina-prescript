@@ -2194,6 +2194,9 @@ fn score_key_page(
     if matches!(target.stage_id, Some(203005 | 204005 | 205003 | 206001 | 207001)) && kp.id.id == 240001 {
         s -= 450.0; // Avoid 67/268 HP Yujin on Ch.5 Realizations & high-burst Briah Abnos
     }
+    if target.stage_id == Some(206001) && kp.hp < 78 {
+        s -= 220.0; // Avoid 70/34 HP/BP pages on Little Red; use sturdy 80+ HP Ch.5 pages
+    }
     s
 }
 
@@ -3141,6 +3144,21 @@ fn pick_best_passives(
                         _ => {}
                     }
                 }
+                if stage_id == Some(206001) {
+                    let low_p = pd.desc.to_ascii_lowercase();
+                    if pd.mechanics.burn_inflict > 0.0
+                        || pd.mechanics.bleed_inflict > 0.0
+                        || (low_p.contains("inflict")
+                            && (low_p.contains("burn") || low_p.contains("bleed")))
+                    {
+                        val -= 200.0; // Avoid DoT passives that kill-steal Wolf and trigger Red rage
+                    }
+                    match pd.id.id {
+                        220004 => val += 45.0, // Your Shield
+                        241002 => val += 45.0, // Liquified Flesh
+                        _ => {}
+                    }
+                }
                 if val > 1.5 {
                     p_list.push(DonorPassiveEntry {
                         id: pd.id.clone(),
@@ -3734,8 +3752,11 @@ fn score_combat_page(
             match card.id.id {
                 506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
                 506001 => total += 34.0,  // Rip Space (big clash & Charge payoff)
-                505004 => total += 24.0,  // Will of the Prescript (strong draw)
-                504005 => total += 20.0,  // Repressed Flesh
+                505004 => total += 28.0,  // Will of the Prescript (strong draw)
+                502006 => total += 28.0,  // Repressed Flesh (Block + Blunt + Draw)
+                505002 => total += 20.0,  // Undertake Prescript (strong 2-cost diamond kill)
+                505001 => total += 20.0,  // To Where the Prescript Points (strong 2-cost)
+                502003 => total += 18.0,  // Creak (strong 2-cost)
                 _ => {}
             }
         }
@@ -3744,26 +3765,42 @@ fn score_combat_page(
                 506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
                 508011 => total -= 30.0,  // Avoid 1-die Fierce Charge vs Wolf
                 506001 => total += 36.0,  // Rip Space (burst Wolf & answer Howl/Bullet Shower)
-                505004 => total += 24.0,  // Will of the Prescript (keep hand full under mass spam)
-                504005 => total += 20.0,  // Repressed Flesh
-                502007 => total += 18.0,  // Puppet Blockade mitigation
+                505004 => total += 30.0,  // Will of the Prescript (high Mass-Sum + Draw 3)
+                502006 => total += 30.0,  // Repressed Flesh (high Mass-Sum + Block + Draw)
+                505002 => total += 22.0,  // Undertake Prescript
+                505001 => total += 22.0,  // To Where the Prescript Points
+                502003 => total += 20.0,  // Creak
+                502007 => total += 16.0,  // Puppet Blockade mitigation
+                506007 => total += 14.0,  // Energy Cycle
                 _ => {}
+            }
+            let cm = card.effective_mechanics();
+            if cm.burn_inflict > 0.0 || cm.bleed_inflict > 0.0 {
+                total -= 180.0; // Avoid Burn/Bleed DoT cards that kill-steal Wolf into Red rage
             }
         }
         Some(207001) => {
             match card.id.id {
                 506002 => total -= 200.0, // Never pick Overcharge
                 508011 => total -= 40.0,  // Avoid 1-die Fierce Charge vs 3-die Harvest Wisdom
-                505004 => total += 26.0,  // Will of the Prescript (prevent empty-hand stagger)
-                504005 => total += 24.0,  // Repressed Flesh (Block + Draw)
+                505004 => total += 58.0,  // Will of the Prescript (mandatory Draw 3)
+                502006 => total += 52.0,  // Repressed Flesh (Block farms Wisdom + Draw 1 + 3-die clash)
+                505002 => total += 32.0,  // Undertake Prescript (Singleton 2-cost)
+                505001 => total += 32.0,  // To Where the Prescript Points (Singleton 2-cost)
+                502003 => total += 28.0,  // Creak (strong 2-cost + Def/multi-die)
+                506007 => total += 18.0,  // Energy Cycle
+                501005 => total -= 35.0,  // Avoid 2-cost 0-draw Endless Battle
+                403001 => total -= 35.0,  // Avoid 3-cost 0-draw Crack of Dawn
+                502007 => total -= 18.0,  // Avoid duplicate Puppet Blockade breaking Singleton
                 _ => {}
             }
-            if card
-                .dice
-                .iter()
-                .any(|d| d.btype == BehaviourType::Def && d.max >= 6)
+            if card.dice.len() >= 2
+                && card
+                    .dice
+                    .iter()
+                    .any(|d| d.btype == BehaviourType::Def && d.max >= 6)
             {
-                total += 36.0; // Farm Wisdom (901902) via high-roll Defense dice
+                total += 14.0; // Mildly favor multi-die cards with high-roll Defense dice
             }
         }
         Some(203005 | 204005) => {
