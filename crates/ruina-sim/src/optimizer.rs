@@ -2194,8 +2194,24 @@ fn score_key_page(
     if matches!(target.stage_id, Some(203005 | 204005 | 205003 | 206001 | 207001)) && kp.id.id == 240001 {
         s -= 450.0; // Avoid 67/268 HP Yujin on Ch.5 Realizations & high-burst Briah Abnos
     }
-    if target.stage_id == Some(206001) && kp.hp < 78 {
-        s -= 220.0; // Avoid 70/34 HP/BP pages on Little Red; use sturdy 80+ HP Ch.5 pages
+    if target.stage_id == Some(206001) {
+        if kp.hp < 78 {
+            s -= 220.0; // Avoid 70/34 HP/BP pages on Little Red; use sturdy 80+ HP Ch.5 pages
+        }
+        let innate_dot = kp.id.id == 240027
+            || kp.passives.iter().any(|pid| {
+                matches!(pid.id.id, 240027 | 240127 | 240227)
+                    || db.passives.get(&pid.id).is_some_and(|pd| {
+                        let low = pd.desc.to_ascii_lowercase();
+                        pd.mechanics.burn_inflict > 0.0
+                            || pd.mechanics.bleed_inflict > 0.0
+                            || low.contains("burn")
+                            || low.contains("bleed")
+                    })
+            });
+        if innate_dot {
+            s -= 500.0; // Never equip Crying Children (Plumed Escutcheon reflects Burn onto Little Red!) or innate DoT pages
+        }
     }
     s
 }
@@ -3148,10 +3164,10 @@ fn pick_best_passives(
                     let low_p = pd.desc.to_ascii_lowercase();
                     if pd.mechanics.burn_inflict > 0.0
                         || pd.mechanics.bleed_inflict > 0.0
-                        || (low_p.contains("inflict")
-                            && (low_p.contains("burn") || low_p.contains("bleed")))
+                        || low_p.contains("burn")
+                        || low_p.contains("bleed")
                     {
-                        val -= 200.0; // Avoid DoT passives that kill-steal Wolf and trigger Red rage
+                        val -= 250.0; // Avoid DoT passives that reflect Burn onto Red or kill-steal Wolf into Red rage
                     }
                     match pd.id.id {
                         220004 => val += 45.0, // Your Shield
@@ -3753,10 +3769,10 @@ fn score_combat_page(
                 506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
                 506001 => total += 34.0,  // Rip Space (big clash & Charge payoff)
                 505004 => total += 28.0,  // Will of the Prescript (strong draw)
-                502006 => total += 28.0,  // Repressed Flesh (Block + Blunt + Draw)
+                502003 => total += 28.0,  // Repressed Flesh (Block + Blunt + Slash + Draw)
                 505002 => total += 20.0,  // Undertake Prescript (strong 2-cost diamond kill)
                 505001 => total += 20.0,  // To Where the Prescript Points (strong 2-cost)
-                502003 => total += 18.0,  // Creak (strong 2-cost)
+                502006 => total += 20.0,  // Creak (strong 2-cost)
                 _ => {}
             }
         }
@@ -3764,19 +3780,34 @@ fn score_combat_page(
             match card.id.id {
                 506002 => total -= 200.0, // Never pick Overcharge (self-immobilizes next turn)
                 508011 => total -= 30.0,  // Avoid 1-die Fierce Charge vs Wolf
+                408002 => total -= 260.0, // Avoid Sparking Spear (inflicts Burn onto Wolf!)
                 506001 => total += 36.0,  // Rip Space (burst Wolf & answer Howl/Bullet Shower)
                 505004 => total += 30.0,  // Will of the Prescript (high Mass-Sum + Draw 3)
-                502006 => total += 30.0,  // Repressed Flesh (high Mass-Sum + Block + Draw)
+                502003 => total += 32.0,  // Repressed Flesh (high Mass-Sum + Block + Draw)
                 505002 => total += 22.0,  // Undertake Prescript
                 505001 => total += 22.0,  // To Where the Prescript Points
-                502003 => total += 20.0,  // Creak
-                502007 => total += 16.0,  // Puppet Blockade mitigation
+                502006 => total += 22.0,  // Creak
+                502007 => total += 20.0,  // Puppet Blockade mitigation
                 506007 => total += 14.0,  // Energy Cycle
                 _ => {}
             }
             let cm = card.effective_mechanics();
-            if cm.burn_inflict > 0.0 || cm.bleed_inflict > 0.0 {
-                total -= 180.0; // Avoid Burn/Bleed DoT cards that kill-steal Wolf into Red rage
+            let low_c_script = card.script.to_ascii_lowercase();
+            let low_c_desc = card.script_desc.to_ascii_lowercase();
+            let has_dot_text = low_c_script.contains("burn")
+                || low_c_script.contains("bleed")
+                || low_c_desc.contains("burn")
+                || low_c_desc.contains("bleed")
+                || card.dice.iter().any(|d| {
+                    let ds = d.script.to_ascii_lowercase();
+                    let dd = d.desc.to_ascii_lowercase();
+                    ds.contains("burn")
+                        || ds.contains("bleed")
+                        || dd.contains("burn")
+                        || dd.contains("bleed")
+                });
+            if cm.burn_inflict > 0.0 || cm.bleed_inflict > 0.0 || has_dot_text {
+                total -= 260.0; // Avoid Burn/Bleed DoT cards that kill-steal Wolf into Red rage
             }
         }
         Some(207001) => {
